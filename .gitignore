@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+
+# Environment & secrets
+.env.local
+.env*.local
+
+# Runtime local database & uploads
+data/
+
+# TypeScript / Next generated files
+tsconfig.tsbuildinfo
+next-env.d.ts
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
