@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Milo</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 14px;
+        width: 288px;
+        background: #0b0b0d;
+        color: #f4f2ec;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .brand img {
+        width: 26px;
+        height: 26px;
+        border-radius: 9999px;
+      }
+      .brand-name {
+        font-family: Georgia, serif;
+        font-size: 16px;
+        letter-spacing: -0.01em;
+      }
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 10px;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        color: rgba(244, 242, 236, 0.65);
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        background: #fbbf24;
+      }
+      .dot.ok {
+        background: #34d399;
+      }
+      .dot.err {
+        background: #fb7185;
+      }
+      .stack {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      button {
+        width: 100%;
+        border: 0;
+        border-radius: 12px;
+        padding: 10px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        text-align: left;
+        transition: transform 120ms ease, filter 120ms ease, background 120ms ease;
+      }
+      button:active {
+        transform: scale(0.98);
+      }
+      .primary {
+        background: #f59e0b;
+        color: #0b0b0d;
+      }
+      .primary:hover {
+        filter: brightness(1.08);
+      }
+      .secondary {
+        background: #131316;
+        color: #f4f2ec;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+      }
+      .secondary:hover {
+        background: #1c1c21;
+        border-color: rgba(245, 158, 11, 0.45);
+      }
+      .sub {
+        display: block;
+        margin-top: 2px;
+        font-size: 10px;
+        font-weight: 400;
+        opacity: 0.78;
+      }
+      .link-btn {
+        background: transparent;
+        color: rgba(244, 242, 236, 0.62);
+        font-size: 11px;
+        font-weight: 500;
+        text-align: center;
+        padding: 6px 8px;
+        margin-top: 2px;
+      }
+      .link-btn:hover {
+        color: #f59e0b;
+      }
+      #note {
+        margin-top: 8px;
+        font-size: 10px;
+        color: #fda4af;
+        text-align: center;
+        display: none;
+        line-height: 1.35;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="brand">
+        <img src="icon48.png" alt="Milo" />
+        <span class="brand-name">Milo</span>
+      </div>
+      <span class="status">
+        <span id="status-dot" class="dot"></span>
+        <span id="status-text">checking...</span>
+      </span>
+    </div>
+
+    <div class="stack">
+      <button id="share-btn" class="primary" type="button">
+        Share Tab / Window (with Audio)
+        <span class="sub">Pick any tab, window, or screen + audio</span>
+      </button>
+
+      <button id="float-btn" class="secondary" type="button">
+        Float Milo on This Tab
+        <span class="sub">Pin Milo bubble + 20s audio onto current tab</span>
+      </button>
+
+      <button id="dash-btn" class="link-btn" type="button">
+        Open Milo Dashboard (localhost:3000)
+      </button>
+    </div>
+
+    <div id="note"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>
