@@ -149,7 +149,10 @@ HOW TO SOUND LIKE A REAL PERSON (NOT AN AI):
       customerSecret,
     });
 
-    const agent = new Agent({ client }).withMllm(
+    const agent = new Agent({
+      client,
+      parameters: { data_channel: 'datastream' },
+    }).withMllm(
       new GeminiLive({
         apiKey: geminiKey,
         model: 'gemini-3.1-flash-live-preview',

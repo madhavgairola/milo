@@ -55,6 +55,7 @@ export interface ScreenInsight {
     id: string;
     title: string;
     concepts: string[];
+    appended?: boolean;
   };
   generatedMcq?: {
     prompt: string;

@@ -49,7 +49,20 @@ export async function POST(req: NextRequest) {
       agentId,
       recentContext = [],
       isInitialSync = false,
+      pageContext,
     } = body;
+
+    const safePageContext =
+      pageContext && typeof pageContext === 'object'
+        ? {
+            title: String(pageContext.title || '').trim(),
+            url: String(pageContext.url || '').trim(),
+            currentTime:
+              typeof pageContext.currentTime === 'number' ? pageContext.currentTime : undefined,
+            recentTranscript: String(pageContext.recentTranscript || '').trim().slice(0, 2200),
+            visibleText: String(pageContext.visibleText || '').trim().slice(0, 1800),
+          }
+        : null;
 
     const safeRecentContext: string[] = Array.isArray(recentContext)
       ? recentContext.map((c) => String(c).trim()).filter(Boolean).slice(-10)
@@ -119,7 +132,14 @@ Return ONLY valid JSON:
     }
 
     const audioTranscript = hasAudio ? await transcribeWavAudio(audioWavBase64) : null;
-    const audioAvailableForAnalysis = Boolean(audioTranscript || hasAudio);
+    const captionTranscript = safePageContext?.recentTranscript || '';
+    const effectiveTranscript = [
+      audioTranscript ? `Audio (Whisper): ${audioTranscript}` : '',
+      captionTranscript ? `Video captions (last ~25s): ${captionTranscript}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const audioAvailableForAnalysis = Boolean(effectiveTranscript || hasAudio);
 
     const intentInstruction =
       intent === 'take-notes'
@@ -143,13 +163,13 @@ Return ONLY valid JSON:
 - Keep "explanation" crisp (2-4 sentences) and "spokenSummary" ultra-natural (1-2 conversational spoken sentences).
 - Set "generatedMcq": null.`;
 
-    const groundingRule = audioTranscript
-      ? `GROUNDING RULE: Base your response strictly on the attached keyframes (if any), the VERBATIM SPOKEN AUDIO below, and RECENT CONVERSATION / SESSION CONTEXT (if provided). Do NOT invent quotes or claims that were neither observed nor spoken.`
+    const groundingRule = effectiveTranscript
+      ? `GROUNDING RULE: Base your response strictly on the attached keyframes (if any), the VERBATIM VIDEO/AUDIO TRANSCRIPT below, visible page context, and recent conversation. Do NOT invent quotes or claims that were neither shown on screen nor spoken.`
       : hasAudio
-      ? `GROUNDING RULE: Tab audio is attached as a file, though Whisper returned no transcript. Inspect the attached audio file, keyframes, and recent context carefully; never invent spoken dialogue.`
-      : safeFrames.length === 0
+      ? `GROUNDING RULE: Tab audio is attached as a file, though Whisper returned no transcript. Inspect the attached audio file, keyframes, and page context carefully; never invent spoken dialogue.`
+      : safeFrames.length === 0 && !safePageContext?.visibleText
       ? `GROUNDING RULE: NO SCREEN FRAMES OR SPOKEN AUDIO WERE CAPTURED — synthesize strictly from RECENT CONVERSATION / SESSION CONTEXT below without inventing unseen details.`
-      : `GROUNDING RULE: NO SPOKEN AUDIO WAS CAPTURED — base your response strictly on the visible screen keyframes${safeRecentContext.length ? ' and recent session context' : ''} and DO NOT guess or invent dialogue from the video.`;
+      : `GROUNDING RULE: NO SPOKEN AUDIO WAS CAPTURED — base your response strictly on the visible screen keyframes${safePageContext?.visibleText ? ', visible page text' : ''}${safeRecentContext.length ? ', and recent session context' : ''} and DO NOT guess or invent dialogue from the video.`;
 
     const systemPrompt = `You are Milo's Multimodal Screen Buddy (Vision + Audio Understanding).
 ${kb}
@@ -189,6 +209,9 @@ Return ONLY valid JSON:
 }`;
 
     const userPrompt = `Note Titles in Library: ${db.notes.map((n) => n.title).join(', ') || 'None yet'}
+${safePageContext?.title ? `PAGE TITLE: ${safePageContext.title}` : ''}
+${safePageContext?.url ? `PAGE URL: ${safePageContext.url}` : ''}
+${typeof safePageContext?.currentTime === 'number' ? `VIDEO TIMESTAMP: ${Math.floor(safePageContext.currentTime)}s` : ''}
 ${userQuestion ? `Student asked: "${userQuestion}"` : ''}
 ${
   safeRecentContext.length > 0
@@ -196,11 +219,16 @@ ${
     : ''
 }
 ${
-  audioTranscript
-    ? `VERBATIM SPOKEN AUDIO FROM THE LAST 20 SECONDS:\n"""\n${audioTranscript}\n"""`
+  effectiveTranscript
+    ? `VERBATIM VIDEO / AUDIO TRANSCRIPT (LAST ~25 SECONDS):\n"""\n${effectiveTranscript}\n"""`
     : hasAudio
     ? 'Tab audio WAV is attached for direct listening.'
-    : 'NO SPOKEN AUDIO WAS CAPTURED (do not guess spoken dialogue).'
+    : 'NO SPOKEN AUDIO OR CAPTIONS WERE CAPTURED (do not guess spoken dialogue).'
+}
+${
+  safePageContext?.visibleText
+    ? `VISIBLE PAGE TEXT:\n"""\n${safePageContext.visibleText}\n"""`
+    : ''
 }
 Attached: ${safeFrames.length} screen keyframe(s)${hasAudio ? ' + 20-second tab audio WAV' : ''}.`;
 
@@ -275,6 +303,8 @@ Attached: ${safeFrames.length} screen keyframe(s)${hasAudio ? ' + 20-second tab 
       whatIsOnScreen: String(aiRes.whatIsOnScreen || fallback.whatIsOnScreen),
       heardSummary: audioTranscript
         ? audioTranscript
+        : captionTranscript
+        ? captionTranscript
         : hasAudio && aiRes.heardSummary
         ? String(aiRes.heardSummary)
         : undefined,
@@ -286,7 +316,9 @@ Attached: ${safeFrames.length} screen keyframe(s)${hasAudio ? ' + 20-second tab 
       generatedMcq: finalMcq,
     };
 
-    let savedNoteResult: { id: string; title: string; concepts: string[] } | undefined;
+    let savedNoteResult:
+      | { id: string; title: string; concepts: string[]; appended?: boolean }
+      | undefined;
     if (intent === 'take-notes') {
       const noteTitle = String(
         aiRes.noteTitle || aiRes.relatedConcepts?.[0] || 'Pocket Study Note'
@@ -299,58 +331,138 @@ Attached: ${safeFrames.length} screen keyframe(s)${hasAudio ? ' + 20-second tab 
         : [];
       const connections = String(aiRes.connections || '').trim();
 
-      const rawText = [
-        `# ${noteTitle}`,
-        coreIdea ? `\n## Core Idea\n${coreIdea}` : '',
-        audioTranscript ? `\n## Spoken Summary\n- ${audioTranscript}` : '',
-        takeaways.length
-          ? `\n## Key Takeaways\n${takeaways.map((t) => `- ${t}`).join('\n')}`
-          : '',
-        connections ? `\n## Connections\n- ${connections}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
+      // Match an existing named note when user says e.g. "add this to my Transformers notes"
+      const qLower = String(userQuestion || '').toLowerCase();
+      const wantsAppend = /\b(add|append|put|save|update|include)\b.*\b(to|into|in)\b.*\bnotes?\b/i.test(qLower);
+      const genericTitleWords = new Set([
+        'notes', 'note', 'fundamentals', 'introduction', 'basics', 'overview',
+        'study', 'guide', 'with', 'from', 'into', 'this', 'that', 'about', 'what',
+        'and', 'the', 'for', 'smart', 'modern',
+      ]);
 
-      const uploadsDir = getUploadsDir();
-      const safeSlug =
-        noteTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'pocket-note';
-      const fileName = `${safeSlug}.md`;
-      const storedPath = path.join(uploadsDir, `${Date.now()}_${fileName}`);
-      fs.writeFileSync(storedPath, rawText, 'utf-8');
+      let targetExistingNote: NoteDocument | undefined;
+      let bestMatchCount = 0;
+      for (const n of db.notes) {
+        const titleWords = n.title
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 4 && !genericTitleWords.has(w));
+        let matches = 0;
+        for (const w of titleWords) {
+          if (qLower.includes(w)) matches++;
+        }
+        if (matches > bestMatchCount) {
+          bestMatchCount = matches;
+          targetExistingNote = n;
+        }
+      }
+      if (!targetExistingNote && wantsAppend && aiRes.bridgedNoteTitle) {
+        const bridgedLower = String(aiRes.bridgedNoteTitle).trim().toLowerCase();
+        targetExistingNote = db.notes.find((n) => n.title.toLowerCase() === bridgedLower);
+      }
 
-      const meta = await extractNoteMetadata(noteTitle, rawText);
       const now = new Date().toISOString();
-      const mergedConcepts = Array.from(
-        new Set([...(insight.relatedConcepts || []), ...meta.concepts])
-      ).slice(0, 6);
 
-      const newNote: NoteDocument = {
-        id: `note_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        title: noteTitle,
-        fileName,
-        sourceType: 'screen-capture',
-        sourcePath: storedPath,
-        contentHash: computeHash(rawText),
-        rawText,
-        summary: meta.summary,
-        concepts: mergedConcepts,
-        wordCount: rawText.split(/\s+/).length,
-        createdAt: now,
-        updatedAt: now,
-      };
+      if (targetExistingNote && (bestMatchCount >= 1 || wantsAppend)) {
+        const sectionBlock = [
+          `\n\n## ${noteTitle}`,
+          coreIdea ? coreIdea : '',
+          takeaways.length ? `\n${takeaways.map((t) => `- ${t}`).join('\n')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
 
-      db.notes.push(newNote);
-      saveDb(db);
-      await resynthesizeSummaryMd(db);
+        const updatedRaw = `${targetExistingNote.rawText.trimEnd()}${sectionBlock}\n`;
+        if (targetExistingNote.sourcePath) {
+          try {
+            if (fs.existsSync(targetExistingNote.sourcePath)) {
+              fs.writeFileSync(targetExistingNote.sourcePath, updatedRaw, 'utf-8');
+            }
+          } catch {}
+        }
 
-      savedNoteResult = {
-        id: newNote.id,
-        title: newNote.title,
-        concepts: newNote.concepts,
-      };
-      insight.savedNote = savedNoteResult;
-      if (!aiRes.explanation) {
-        insight.explanation = `Saved "${newNote.title}" to your library & brain map.`;
+        const meta = await extractNoteMetadata(targetExistingNote.title, updatedRaw);
+        targetExistingNote.rawText = updatedRaw;
+        targetExistingNote.contentHash = computeHash(updatedRaw);
+        targetExistingNote.wordCount = updatedRaw.split(/\s+/).length;
+        targetExistingNote.summary = meta.summary;
+        targetExistingNote.concepts = Array.from(
+          new Set([
+            ...(targetExistingNote.concepts || []),
+            ...(insight.relatedConcepts || []),
+            ...meta.concepts,
+          ])
+        ).slice(0, 10);
+        targetExistingNote.updatedAt = now;
+
+        saveDb(db);
+        await resynthesizeSummaryMd(db);
+
+        savedNoteResult = {
+          id: targetExistingNote.id,
+          title: targetExistingNote.title,
+          concepts: targetExistingNote.concepts,
+          appended: true,
+        };
+        insight.savedNote = savedNoteResult;
+        insight.explanation = `Added "${noteTitle}" to your ${targetExistingNote.title} notes.`;
+        aiRes.spokenSummary =
+          aiRes.spokenSummary || `Done—I added "${noteTitle}" to your ${targetExistingNote.title} notes.`;
+      } else {
+        const rawText = [
+          `# ${noteTitle}`,
+          coreIdea ? `\n## Core Idea\n${coreIdea}` : '',
+          audioTranscript ? `\n## Spoken Summary\n- ${audioTranscript}` : captionTranscript ? `\n## Spoken Summary\n- ${captionTranscript}` : '',
+          takeaways.length
+            ? `\n## Key Takeaways\n${takeaways.map((t) => `- ${t}`).join('\n')}`
+            : '',
+          connections ? `\n## Connections\n- ${connections}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const uploadsDir = getUploadsDir();
+        const safeSlug =
+          noteTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'pocket-note';
+        const fileName = `${safeSlug}.md`;
+        const storedPath = path.join(uploadsDir, `${Date.now()}_${fileName}`);
+        fs.writeFileSync(storedPath, rawText, 'utf-8');
+
+        const meta = await extractNoteMetadata(noteTitle, rawText);
+        const mergedConcepts = Array.from(
+          new Set([...(insight.relatedConcepts || []), ...meta.concepts])
+        ).slice(0, 6);
+
+        const newNote: NoteDocument = {
+          id: `note_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          title: noteTitle,
+          fileName,
+          sourceType: 'screen-capture',
+          sourcePath: storedPath,
+          contentHash: computeHash(rawText),
+          rawText,
+          summary: meta.summary,
+          concepts: mergedConcepts,
+          wordCount: rawText.split(/\s+/).length,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        db.notes.push(newNote);
+        saveDb(db);
+        await resynthesizeSummaryMd(db);
+
+        savedNoteResult = {
+          id: newNote.id,
+          title: newNote.title,
+          concepts: newNote.concepts,
+          appended: false,
+        };
+        insight.savedNote = savedNoteResult;
+        if (!aiRes.explanation) {
+          insight.explanation = `Saved "${newNote.title}" to your library & brain map.`;
+        }
       }
     }
 
@@ -401,6 +513,7 @@ Attached: ${safeFrames.length} screen keyframe(s)${hasAudio ? ' + 20-second tab 
 
     return NextResponse.json({
       insight,
+      spokenSummary: spokenText,
       savedNote: savedNoteResult,
       session,
     });

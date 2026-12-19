@@ -11,6 +11,7 @@ const dashBtn = document.getElementById('dash-btn');
 const closeBtn = document.getElementById('close-btn');
 
 const glowEl = document.getElementById('glow');
+const miloWrapEl = document.getElementById('milo-wrap');
 const miloSvgEl = document.getElementById('milo-svg');
 const videoPillEl = document.getElementById('video-pill');
 const videoPillDotEl = document.getElementById('video-pill-dot');
@@ -26,16 +27,10 @@ let seeingTitle = '';
 let serverOnline = false;
 
 let sessionId = null;
-let agentId = null;
-let rtcClient = null;
-let localMicTrack = null;
-let levelInterval = null;
-const remoteAudioTracks = new Set();
-
-let voiceConnected = false;
-let voiceConnecting = false;
 let isMuted = false;
 let speaking = false;
+let listening = false;
+let micBlocked = false;
 
 let analyzing = null; // 'explain-20s' | 'quiz' | 'take-notes' | null
 let latestInsight = null;
@@ -44,15 +39,25 @@ let mcqResult = null;
 let savedBrainId = null;
 let recentContext = [];
 let lastFrameSig = '';
-let lastVoiceTriggerAt = 0;
 
+let recognition = null;
+let recognitionRestartTimer = null;
+let currentAudio = null;
+let currentBlobUrl = null;
 let syncInitialTimer = null;
 let syncPollTimer = null;
+const pendingPageReqs = new Map();
 
 function pushContext(line) {
   const clean = String(line || '').trim();
   if (!clean) return;
   recentContext = [...recentContext.slice(-9), clean];
+}
+
+function cleanVideoTitle(raw) {
+  return String(raw || '')
+    .replace(/\s*[-–|]\s*YouTube\s*$/i, '')
+    .trim();
 }
 
 function sendBg(msg) {
@@ -71,10 +76,29 @@ function sendBg(msg) {
   });
 }
 
-function cleanVideoTitle(raw) {
-  return String(raw || '')
-    .replace(/\s*[-–|]\s*YouTube\s*$/i, '')
-    .trim();
+function requestPageContext() {
+  const reqId = `ctx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (pendingPageReqs.has(reqId)) {
+        pendingPageReqs.delete(reqId);
+        resolve(null);
+      }
+    }, 2500);
+
+    pendingPageReqs.set(reqId, (data) => {
+      clearTimeout(timer);
+      resolve(data || null);
+    });
+
+    try {
+      window.parent.postMessage({ source: 'milo-ext', type: 'GET_PAGE_CONTEXT', reqId }, '*');
+    } catch {
+      clearTimeout(timer);
+      pendingPageReqs.delete(reqId);
+      resolve(null);
+    }
+  });
 }
 
 function updateResize() {
@@ -83,7 +107,7 @@ function updateResize() {
       source: 'milo-ext',
       type: 'MILO_RESIZE',
       width: latestInsight ? 276 : 256,
-      height: latestInsight ? 384 : 268,
+      height: latestInsight ? 388 : 268,
     },
     '*'
   );
@@ -103,25 +127,26 @@ function renderStatus() {
   if (speaking) {
     vdotEl.className = 'vdot speaking';
     vstatusTextEl.textContent = 'Speaking';
-  } else if (voiceConnected) {
-    vdotEl.className = isMuted ? 'vdot muted' : 'vdot live';
-    vstatusTextEl.textContent = isMuted ? 'Muted' : 'Listening';
-  } else if (voiceConnecting) {
-    vdotEl.className = 'vdot';
-    vstatusTextEl.textContent = 'Connecting...';
+  } else if (isMuted) {
+    vdotEl.className = 'vdot muted';
+    vstatusTextEl.textContent = 'Muted';
+  } else if (listening && isOpen) {
+    vdotEl.className = 'vdot live';
+    vstatusTextEl.textContent = 'Listening';
   } else {
     vdotEl.className = 'vdot';
-    vstatusTextEl.textContent = 'Ready';
+    vstatusTextEl.textContent = micBlocked ? 'Mic needed' : 'Ready';
   }
 
-  muteBtn.classList.toggle('hidden', !voiceConnected);
+  muteBtn.classList.toggle('hidden', !serverOnline || micBlocked);
   muteBtn.classList.toggle('muted', isMuted);
   muteBtn.title = isMuted ? 'Unmute mic' : 'Mute mic';
+  micPillBtn.classList.toggle('show', micBlocked);
 
   const busyOrSpeaking = Boolean(analyzing) || speaking;
   glowEl.className = busyOrSpeaking
     ? 'glow active'
-    : voiceConnected && !isMuted
+    : listening && !isMuted && isOpen
     ? 'glow live'
     : 'glow';
   miloSvgEl.classList.toggle('bob', busyOrSpeaking);
@@ -134,7 +159,7 @@ function renderStatus() {
         ? 'Saving note...'
         : analyzing === 'quiz'
         ? 'Building quiz...'
-        : 'Checking last 20s...';
+        : 'Checking your screen...';
   } else {
     const cleaned = cleanVideoTitle(seeingTitle);
     if (cleaned) {
@@ -175,13 +200,17 @@ function renderCard() {
   if (latestInsight.savedNote) {
     const title = document.createElement('p');
     title.className = 'saved-title';
-    title.textContent = `Saved: ${latestInsight.savedNote.title}`;
+    title.textContent = latestInsight.savedNote.appended
+      ? `Added to ${latestInsight.savedNote.title} ✓`
+      : `Saved: ${latestInsight.savedNote.title} ✓`;
     const sub = document.createElement('p');
     sub.className = 'saved-sub';
     const count = Array.isArray(latestInsight.savedNote.concepts)
       ? latestInsight.savedNote.concepts.length
       : 0;
-    sub.textContent = `Synced to localhost:3000 (${count} concepts)`;
+    sub.textContent = latestInsight.savedNote.appended
+      ? `Updated note on localhost:3000 (${count} concepts)`
+      : `Synced to localhost:3000 (${count} concepts)`;
     cardEl.appendChild(title);
     cardEl.appendChild(sub);
     updateResize();
@@ -262,192 +291,104 @@ function renderCard() {
   updateResize();
 }
 
-async function applyAgoraPaused(paused) {
-  if (localMicTrack) {
+function stopRecognition() {
+  if (recognitionRestartTimer) {
+    clearTimeout(recognitionRestartTimer);
+    recognitionRestartTimer = null;
+  }
+  listening = false;
+  if (recognition) {
+    const rec = recognition;
+    recognition = null;
     try {
-      await localMicTrack.setMuted(paused ? true : isMuted);
+      rec.onend = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.stop();
     } catch {}
   }
-  remoteAudioTracks.forEach((track) => {
-    try {
-      track.setVolume(paused ? 0 : 100);
-    } catch {}
-  });
+  renderStatus();
 }
 
-async function stopAgoraVoice() {
-  if (levelInterval) {
-    clearInterval(levelInterval);
-    levelInterval = null;
+function scheduleRestartRecognition(delayMs = 220) {
+  if (recognitionRestartTimer) {
+    clearTimeout(recognitionRestartTimer);
   }
-  remoteAudioTracks.clear();
-  if (localMicTrack) {
+  recognitionRestartTimer = setTimeout(() => {
+    recognitionRestartTimer = null;
+    if (isOpen && !isMuted && !speaking && !analyzing && serverOnline && !micBlocked) {
+      startRecognition();
+    }
+  }, delayMs);
+}
+
+function stopSpeaking() {
+  if (currentAudio) {
     try {
-      localMicTrack.stop();
-      localMicTrack.close();
+      currentAudio.pause();
+      currentAudio.src = '';
     } catch {}
-    localMicTrack = null;
+    currentAudio = null;
   }
-  if (rtcClient) {
-    try {
-      await rtcClient.leave();
-    } catch {}
-    rtcClient = null;
+  if (currentBlobUrl) {
+    URL.revokeObjectURL(currentBlobUrl);
+    currentBlobUrl = null;
   }
-  voiceConnected = false;
+  try {
+    window.speechSynthesis?.cancel();
+  } catch {}
   speaking = false;
   renderStatus();
 }
 
-async function checkServerOnline() {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2200);
-    const res = await fetch(`${MILO_BASE_URL}/api/sessions`, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error('Offline');
-    serverOnline = true;
-    offlineEl.classList.remove('show');
-    shellEl.classList.remove('hide');
-    return true;
-  } catch {
-    serverOnline = false;
-    shellEl.classList.add('hide');
-    offlineEl.classList.add('show');
-    return false;
-  }
-}
+async function speakText(text) {
+  const clean = String(text || '').trim();
+  if (!clean || !isOpen) return;
 
-async function ensureSessionAndVoice() {
-  if (!serverOnline) {
-    const ok = await checkServerOnline();
-    if (!ok) return;
-  }
-  if (voiceConnecting) return;
-
-  voiceConnecting = true;
+  stopRecognition();
+  stopSpeaking();
+  speaking = true;
   renderStatus();
 
+  const finishSpeech = () => {
+    stopSpeaking();
+    scheduleRestartRecognition(260);
+  };
+
   try {
-    if (!sessionId) {
-      const bpRes = await fetch(`${MILO_BASE_URL}/api/study/blueprint`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          noteIds: [],
-          mode: 'screen-buddy',
-          channel: 'voice-text',
-        }),
-      });
-      const bpData = await bpRes.json();
-      if (bpRes.ok && bpData.sessionId) {
-        sessionId = bpData.sessionId;
-      }
-    }
-
-    if (!sessionId || agentId) return;
-
-    const AgoraRTC = window.AgoraRTC;
-    if (!AgoraRTC) return;
-
-    const candidateUid = Math.floor(100000 + Math.random() * 800000);
-    const startRes = await fetch(`${MILO_BASE_URL}/api/agora-mllm/start`, {
+    const res = await fetch(`${MILO_BASE_URL}/api/voice/speak`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, candidateUid }),
+      body: JSON.stringify({ text: clean, voice: 'onyx' }),
     });
-    const startData = await startRes.json();
-    if (!startRes.ok || !startData.available || !startData.app_id) return;
-
-    agentId = startData.agent_id;
-
-    AgoraRTC.setLogLevel(3);
-    const client = AgoraRTC.createClient({ mode: 'rtc', codec: 'vp8' });
-    rtcClient = client;
-
-    client.on('user-published', async (user, mediaType) => {
-      if (mediaType !== 'audio') return;
-      try {
-        await client.subscribe(user, mediaType);
-        if (user.audioTrack) {
-          remoteAudioTracks.add(user.audioTrack);
-          user.audioTrack.play();
-          user.audioTrack.setVolume(isOpen ? 100 : 0);
-        }
-      } catch {}
-    });
-
-    client.on('user-unpublished', (user, mediaType) => {
-      if (mediaType === 'audio' && user.audioTrack) {
-        remoteAudioTracks.delete(user.audioTrack);
-      }
-    });
-
-    client.on('stream-message', (_uid, payload) => {
-      try {
-        const str = new TextDecoder('utf8').decode(payload);
-        const data = JSON.parse(str);
-        if (data?.text) {
-          const numUid = Number(data.uid);
-          const speaker = numUid === 9991 || numUid === 9999 ? 'milo' : 'user';
-          handleTranscript(speaker, String(data.text), Boolean(data.is_final));
-        }
-      } catch {}
-    });
-
-    await client.join(
-      startData.app_id,
-      startData.channel_name,
-      startData.candidate_token,
-      candidateUid
-    );
-
-    try {
-      localMicTrack = await AgoraRTC.createMicrophoneAudioTrack();
-      await client.publish([localMicTrack]);
-      micPillBtn.classList.remove('show');
-    } catch (micErr) {
-      const msg = String(micErr?.message || micErr || '');
-      if (
-        micErr?.name === 'NotAllowedError' ||
-        /permission|denied|not allowed|DEVICE_NOT_FOUND/i.test(msg)
-      ) {
-        micPillBtn.classList.add('show');
-      }
-      await stopAgoraVoice();
-      if (agentId) {
-        const stopId = agentId;
-        agentId = null;
-        fetch(`${MILO_BASE_URL}/api/agora-mllm/stop`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agent_id: stopId }),
-        }).catch(() => {});
-      }
+    if (!res.ok) throw new Error('TTS fallback');
+    if (!isOpen) {
+      stopSpeaking();
       return;
     }
 
-    voiceConnected = true;
-    await applyAgoraPaused(!isOpen);
-
-    levelInterval = setInterval(() => {
-      if (!rtcClient) return;
-      const stats = rtcClient.getRemoteAudioStats();
-      let maxLevel = 0;
-      Object.values(stats).forEach((s) => {
-        if ((s?.receiveLevel ?? 0) > maxLevel) maxLevel = s.receiveLevel;
-      });
-      const nextSpeaking = isOpen && maxLevel > 8;
-      if (nextSpeaking !== speaking) {
-        speaking = nextSpeaking;
-        renderStatus();
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    currentBlobUrl = url;
+    const audio = new Audio(url);
+    currentAudio = audio;
+    audio.onended = finishSpeech;
+    audio.onerror = finishSpeech;
+    await audio.play();
+    return;
+  } catch {
+    // Graceful browser TTS fallback if neural TTS fails
+    try {
+      if (window.speechSynthesis && isOpen) {
+        const u = new SpeechSynthesisUtterance(clean);
+        u.rate = 1.04;
+        u.onend = finishSpeech;
+        u.onerror = finishSpeech;
+        window.speechSynthesis.speak(u);
+        return;
       }
-    }, 160);
-  } catch (err) {
-    console.warn('[Milo Ext] Voice connect fallback:', err?.message || err);
-  } finally {
-    voiceConnecting = false;
-    renderStatus();
+    } catch {}
+    finishSpeech();
   }
 }
 
@@ -518,97 +459,170 @@ function matchSpokenMcqOption(spoken, options) {
   return null;
 }
 
-function handleTranscript(speaker, text, isFinal) {
+function handleUserUtterance(text) {
   const clean = String(text || '').trim();
-  if (!clean) return;
-  if (isFinal) {
-    pushContext(`${speaker === 'user' ? 'Student' : 'Milo'}: ${clean}`);
-  }
-  if (!isOpen || speaker !== 'user' || !isFinal || analyzing) return;
+  if (!clean || !isOpen || analyzing || speaking) return;
 
-  const lower = clean.toLowerCase();
-  const now = Date.now();
-  if (now - lastVoiceTriggerAt < 4500) return;
+  pushContext(`Student: ${clean}`);
 
   const hasUnansweredQuiz = Boolean(latestInsight?.generatedMcq && selectedOption === null);
 
+  // 1) Note-taking (supports "add this to my Transformers notes")
   if (
     /(take|make|create|write|save|jot)\s+(me\s+)?(some\s+|a\s+)?notes?|add\s+(this|it)?\s*to\s+.*notes?|write this down|note this|jot this down|notes?\s+(on|about|from)\s+(this|what|my screen)/i.test(
       clean
     )
   ) {
-    lastVoiceTriggerAt = now;
     void runAction('take-notes', clean);
     return;
   }
 
+  // 2) Anti-spoiler guard on active unanswered quiz
   if (
     hasUnansweredQuiz &&
     /tell me the answer|give me the answer|what'?s the answer|which (option|one) is (right|correct)|just tell me|answer to this/i.test(
       clean
     )
   ) {
-    lastVoiceTriggerAt = now;
-    if (agentId) {
-      fetch(`${MILO_BASE_URL}/api/agora-mllm/workspace-update`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          agent_id: agentId,
-          interrupt: true,
-          text: '[ANTI-SPOILER GUARD] Student asked for the quiz answer before picking an option. Playfully refuse to reveal the answer and give at most ONE short Socratic hint.',
-        }),
-      }).catch(() => {});
-    }
+    const concept = latestInsight?.generatedMcq?.concept || 'this idea';
+    void speakText(
+      `Nice try—I'm not handing you the answer! Think carefully about what ${concept} actually does, and pick the option that matches.`
+    );
     return;
   }
 
+  // 3) Hands-free voice MCQ option selection
   if (hasUnansweredQuiz && latestInsight?.generatedMcq?.options) {
     const matchedIdx = matchSpokenMcqOption(clean, latestInsight.generatedMcq.options);
     if (matchedIdx !== null) {
-      lastVoiceTriggerAt = now;
-      void handleSelectMcq(matchedIdx);
+      void handleSelectMcq(matchedIdx, true);
       return;
     }
   }
 
-  if (/quiz me|test me|add to quiz|quiz on this/i.test(clean)) {
-    lastVoiceTriggerAt = now;
+  // 4) Quiz request
+  if (/quiz me|test me|add to quiz|quiz on this|ask me a question/i.test(clean)) {
     void runAction('quiz', clean);
     return;
   }
 
-  if (
-    !hasUnansweredQuiz &&
-    (lower.includes('last 20') ||
-      lower.includes('explain') ||
-      lower.includes('what did') ||
-      lower.includes('just happened') ||
-      lower.includes('just say') ||
-      lower.includes('on my screen') ||
-      lower.includes('see my screen') ||
-      lower.includes('can you see') ||
-      lower.includes('what is this') ||
-      lower.includes("what's this") ||
-      lower.includes('what am i looking') ||
-      lower.includes('look at this') ||
-      lower.includes('read this') ||
-      lower.includes('this slide') ||
-      lower.includes('this code') ||
-      lower.includes('this diagram') ||
-      lower.includes('this page'))
-  ) {
-    lastVoiceTriggerAt = now;
+  // 5) Any other spoken question/follow-up -> grounded screen + transcript explanation!
+  if (clean.length >= 3) {
     void runAction('explain-20s', clean);
   }
 }
 
+function startRecognition() {
+  if (recognition || !isOpen || isMuted || speaking || analyzing || !serverOnline || micBlocked) {
+    return;
+  }
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) {
+    showError('Speech recognition is unavailable in this browser.');
+    return;
+  }
+
+  try {
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+
+    rec.onstart = () => {
+      listening = true;
+      micBlocked = false;
+      renderStatus();
+    };
+
+    rec.onresult = (event) => {
+      let finalChunk = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        if (res.isFinal && res[0]?.transcript) {
+          finalChunk += ' ' + res[0].transcript;
+        }
+      }
+      finalChunk = finalChunk.trim();
+      if (finalChunk) {
+        handleUserUtterance(finalChunk);
+      }
+    };
+
+    rec.onerror = (event) => {
+      const code = event?.error || '';
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        micBlocked = true;
+        stopRecognition();
+        renderStatus();
+      }
+    };
+
+    rec.onend = () => {
+      if (recognition === rec) {
+        recognition = null;
+        listening = false;
+        renderStatus();
+        scheduleRestartRecognition(200);
+      }
+    };
+
+    recognition = rec;
+    rec.start();
+  } catch {
+    recognition = null;
+    listening = false;
+    renderStatus();
+  }
+}
+
+async function checkServerOnline() {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2200);
+    const res = await fetch(`${MILO_BASE_URL}/api/sessions`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error('Offline');
+    serverOnline = true;
+    offlineEl.classList.remove('show');
+    shellEl.classList.remove('hide');
+    return true;
+  } catch {
+    serverOnline = false;
+    shellEl.classList.add('hide');
+    offlineEl.classList.add('show');
+    return false;
+  }
+}
+
+async function ensureSession() {
+  if (sessionId) return sessionId;
+  if (!serverOnline) {
+    const ok = await checkServerOnline();
+    if (!ok) return null;
+  }
+  try {
+    const bpRes = await fetch(`${MILO_BASE_URL}/api/study/blueprint`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        noteIds: [],
+        mode: 'screen-buddy',
+        channel: 'voice-text',
+      }),
+    });
+    const bpData = await bpRes.json();
+    if (bpRes.ok && bpData.sessionId) {
+      sessionId = bpData.sessionId;
+      return sessionId;
+    }
+  } catch {}
+  return null;
+}
+
 async function syncVisibleScreen(isInitial) {
   if (!isOpen || analyzing || !serverOnline) return;
-  if (!sessionId) {
-    await ensureSessionAndVoice();
-  }
-  if (!sessionId) return;
+  const activeId = await ensureSession();
+  if (!activeId) return;
 
   const cap = await sendBg({ type: 'CAPTURE_VISIBLE_TAB' });
   const frame = cap?.frameBase64;
@@ -628,10 +642,9 @@ async function syncVisibleScreen(isInitial) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sessionId,
+        sessionId: activeId,
         intent: 'passive-watch',
         frames: [frame],
-        agentId: agentId || undefined,
         isInitialSync: Boolean(isInitial),
       }),
     });
@@ -639,9 +652,6 @@ async function syncVisibleScreen(isInitial) {
     if (d?.passive?.pageTitle || d?.passive?.whatIsOnScreen) {
       seeingTitle = String(d.passive.pageTitle || d.passive.whatIsOnScreen);
       renderStatus();
-    }
-    if (d?.passive?.whatIsOnScreen) {
-      pushContext(`Screen: ${d.passive.whatIsOnScreen}`);
     }
   } catch {}
 }
@@ -653,6 +663,8 @@ async function runAction(intent, userQuestion) {
     if (!ok) return;
   }
 
+  stopRecognition();
+  stopSpeaking();
   analyzing = intent;
   selectedOption = null;
   mcqResult = null;
@@ -660,46 +672,45 @@ async function runAction(intent, userQuestion) {
   renderStatus();
 
   try {
-    if (!sessionId) {
-      await ensureSessionAndVoice();
-    }
-    if (!sessionId) {
+    const activeId = await ensureSession();
+    if (!activeId) {
       throw new Error('Could not connect to Milo on localhost:3000.');
     }
+
+    const [win, pageContext] = await Promise.all([
+      sendBg({ type: 'CAPTURE_WINDOW' }),
+      requestPageContext(),
+    ]);
 
     let frames = [];
     let audioWavBase64 = undefined;
 
-    const win = await sendBg({ type: 'CAPTURE_WINDOW' });
     if (win?.ok) {
       if (win.frameBase64) frames = [win.frameBase64];
       if (win.audioWavBase64) audioWavBase64 = win.audioWavBase64;
-      if (typeof win.hasTabAudio === 'boolean') {
-        tabAudioActive = win.hasTabAudio;
-      }
-      if (win.tabTitle && !seeingTitle) {
-        seeingTitle = String(win.tabTitle);
-      }
-    } else if (intent !== 'take-notes') {
-      throw new Error(win?.error || 'Press Alt+M or use Share Window icon to grant tab access.');
+      if (typeof win.hasTabAudio === 'boolean') tabAudioActive = win.hasTabAudio;
+      if (win.tabTitle) seeingTitle = String(win.tabTitle);
+    }
+    if (pageContext?.title && !seeingTitle) {
+      seeingTitle = String(pageContext.title);
     }
 
     const res = await fetch(`${MILO_BASE_URL}/api/study/analyze-screen`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sessionId,
+        sessionId: activeId,
         intent,
         frames,
         audioWavBase64,
+        pageContext,
         userQuestion: userQuestion ? String(userQuestion).trim() : undefined,
-        agentId: agentId || undefined,
         recentContext,
       }),
     });
     const data = await res.json();
     if (!res.ok || !data.insight) {
-      throw new Error(data.error || 'Action failed.');
+      throw new Error(data.error || 'Could not analyze your screen.');
     }
 
     latestInsight = data.insight;
@@ -714,16 +725,30 @@ async function runAction(intent, userQuestion) {
     if (latestInsight.explanation) {
       pushContext(`Milo: ${latestInsight.explanation}`);
     }
-    renderCard();
-  } catch (err) {
-    showError(err?.message || 'Could not capture active tab.');
-  } finally {
+
     analyzing = null;
+    renderCard();
     renderStatus();
+
+    const lineToSpeak =
+      intent === 'quiz' && latestInsight.generatedMcq
+        ? `${latestInsight.generatedMcq.prompt}`
+        : data.spokenSummary || latestInsight.explanation;
+
+    if (lineToSpeak) {
+      await speakText(lineToSpeak);
+    } else {
+      scheduleRestartRecognition(200);
+    }
+  } catch (err) {
+    analyzing = null;
+    showError(err?.message || 'Could not reach Milo.');
+    renderStatus();
+    scheduleRestartRecognition(400);
   }
 }
 
-async function handleSelectMcq(idx) {
+async function handleSelectMcq(idx, speakFeedback = false) {
   const mcq = latestInsight?.generatedMcq;
   if (!mcq || !sessionId || selectedOption !== null) return;
 
@@ -750,18 +775,6 @@ async function handleSelectMcq(idx) {
       isCorrect: Boolean(data.isCorrect ?? idx === mcq.correctOptionIndex),
       feedback: data.feedback || mcq.explanation,
     };
-
-    if (agentId) {
-      fetch(`${MILO_BASE_URL}/api/agora-mllm/workspace-update`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          agent_id: agentId,
-          interrupt: true,
-          text: `[QUIZ ANSWERED — USER LOCKED IN OPTION ${idx + 1}]: "${mcq.options[idx]}" for "${mcq.prompt}". Correct answer: "${mcq.options[mcq.correctOptionIndex]}". React briefly in 1 natural sentence.`,
-        }),
-      }).catch(() => {});
-    }
   } catch {
     mcqResult = {
       isCorrect: idx === mcq.correctOptionIndex,
@@ -769,6 +782,9 @@ async function handleSelectMcq(idx) {
     };
   }
   renderCard();
+  if (speakFeedback && mcqResult?.feedback) {
+    void speakText(mcqResult.feedback);
+  }
 }
 
 async function handleSaveToBrain(btn) {
@@ -815,18 +831,21 @@ function clearSyncTimers() {
 }
 
 function onOpenStateChanged() {
-  void applyAgoraPaused(!isOpen);
   clearSyncTimers();
 
-  if (!isOpen) return;
+  if (!isOpen) {
+    stopSpeaking();
+    stopRecognition();
+    return;
+  }
 
-  if (!voiceConnected && !voiceConnecting && !agentId) {
-    void ensureSessionAndVoice();
+  if (serverOnline && !isMuted && !speaking && !analyzing && !micBlocked) {
+    startRecognition();
   }
 
   syncInitialTimer = setTimeout(() => {
     void syncVisibleScreen(true);
-  }, 1200);
+  }, 1000);
 
   syncPollTimer = setInterval(() => {
     void syncVisibleScreen(false);
@@ -835,8 +854,25 @@ function onOpenStateChanged() {
 
 muteBtn.addEventListener('click', () => {
   isMuted = !isMuted;
-  void applyAgoraPaused(!isOpen);
+  if (isMuted) {
+    stopRecognition();
+  } else {
+    startRecognition();
+  }
   renderStatus();
+});
+
+miloWrapEl.addEventListener('click', () => {
+  if (speaking) {
+    stopSpeaking();
+    scheduleRestartRecognition(150);
+  } else if (isMuted) {
+    isMuted = false;
+    startRecognition();
+    renderStatus();
+  } else if (!listening && !micBlocked) {
+    startRecognition();
+  }
 });
 
 dashBtn.addEventListener('click', () => {
@@ -860,6 +896,16 @@ retryBtn.addEventListener('click', () => {
 window.addEventListener('message', (ev) => {
   const msg = ev.data;
   if (!msg || typeof msg !== 'object') return;
+
+  if (msg.source === 'milo-content' && msg.type === 'PAGE_CONTEXT_RES' && msg.reqId) {
+    const resolver = pendingPageReqs.get(msg.reqId);
+    if (resolver) {
+      pendingPageReqs.delete(msg.reqId);
+      resolver(msg.data);
+    }
+    return;
+  }
+
   if (msg.source === 'milo-content' && msg.type === 'MILO_STATE') {
     isOpen = Boolean(msg.open);
     if (typeof msg.audioActive === 'boolean') {
@@ -877,24 +923,18 @@ window.addEventListener('message', (ev) => {
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === 'MILO_MIC_GRANTED_BROADCAST') {
-    micPillBtn.classList.remove('show');
-    if (serverOnline && isOpen && !voiceConnected && !voiceConnecting) {
-      void ensureSessionAndVoice();
+    micBlocked = false;
+    renderStatus();
+    if (serverOnline && isOpen && !isMuted) {
+      startRecognition();
     }
   }
 });
 
 window.addEventListener('beforeunload', () => {
   clearSyncTimers();
-  void stopAgoraVoice();
-  if (agentId) {
-    try {
-      navigator.sendBeacon(
-        `${MILO_BASE_URL}/api/agora-mllm/stop`,
-        new Blob([JSON.stringify({ agent_id: agentId })], { type: 'application/json' })
-      );
-    } catch {}
-  }
+  stopSpeaking();
+  stopRecognition();
 });
 
 async function boot() {

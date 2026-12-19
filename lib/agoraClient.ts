@@ -54,14 +54,56 @@ export async function startAgoraVoice(
     }
   });
 
+  const streamChunkMap = new Map<string, { parts: string[]; total: number }>();
+
   client.on('stream-message', (_uid: number, payload: Uint8Array) => {
     try {
       const str = new TextDecoder('utf8').decode(payload);
-      const data = JSON.parse(str);
+      let jsonStr = str;
+
+      // Decode Agora ConvoAI 4-part chunked format: messageId|partIdx|totalParts|base64Json
+      if (str.includes('|') && !str.trimStart().startsWith('{')) {
+        const pipeParts = str.split('|');
+        if (pipeParts.length >= 4) {
+          const messageId = pipeParts[0];
+          const partIdx = Number(pipeParts[1]) - 1;
+          const totalParts = Number(pipeParts[2]);
+          const b64Chunk = pipeParts.slice(3).join('|');
+
+          if (Number.isInteger(partIdx) && Number.isInteger(totalParts) && totalParts > 0 && partIdx >= 0 && partIdx < totalParts) {
+            let entry = streamChunkMap.get(messageId);
+            if (!entry) {
+              entry = { parts: new Array(totalParts).fill(''), total: totalParts };
+              streamChunkMap.set(messageId, entry);
+            }
+            entry.parts[partIdx] = b64Chunk;
+            if (entry.parts.every((p) => p.length > 0)) {
+              const combined = entry.parts.join('');
+              streamChunkMap.delete(messageId);
+              const binary = atob(combined);
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              jsonStr = new TextDecoder('utf8').decode(bytes);
+            } else {
+              return;
+            }
+          }
+        }
+      }
+
+      const data = JSON.parse(jsonStr);
       if (data?.text) {
         const numUid = Number(data.uid);
-        const speaker = numUid === 9991 || numUid === 9999 ? 'milo' : 'user';
-        handlers.onTranscript(speaker, String(data.text), Boolean(data.is_final));
+        const speaker =
+          data.object === 'assistant.transcription' || numUid === 9991 || numUid === 9999
+            ? 'milo'
+            : 'user';
+        const isFinal = Boolean(
+          data.is_final ?? data.final ?? (data.object === 'user.transcription' ? data.final : false)
+        );
+        handlers.onTranscript(speaker, String(data.text), isFinal);
       }
     } catch {
       // Ignore non-JSON control messages
