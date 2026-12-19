@@ -183,7 +183,7 @@ Return ONLY valid JSON:
   "whatIsOnScreen": "1 crisp sentence describing what slide/video/code/diagram or topic is in focus",
   "heardSummary": "${audioAvailableForAnalysis ? 'Concise summary of what was actually spoken (or empty string if silent)' : ''}",
   "explanation": "Clear explanation grounded strictly in screen + notes${audioTranscript ? ' + spoken audio' : ''}",
-  "spokenSummary": "1-2 natural spoken sentences for Milo to say out loud",${
+  "spokenSummary": "1-2 short, casual spoken sentences like a real friend explaining it across a desk—use contractions, no stiff textbook phrasing or robotic narration",${
     intent === 'take-notes'
       ? `
   "noteTitle": "2-6 word topic title",

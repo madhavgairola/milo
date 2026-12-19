@@ -20,6 +20,20 @@
         -webkit-font-smoothing: antialiased;
         user-select: none;
       }
+      ::-webkit-scrollbar {
+        width: 4px;
+        height: 4px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.16);
+        border-radius: 9999px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: rgba(245, 158, 11, 0.45);
+      }
       .shell {
         width: 100%;
         height: 100%;
@@ -242,6 +256,25 @@
         flex-shrink: 0;
       }
       .err-box.show {
+        display: block;
+      }
+      .toast {
+        display: none;
+        margin: 0 14px 10px 14px;
+        padding: 6px 10px;
+        border-radius: 9999px;
+        background: rgba(16, 185, 129, 0.14);
+        border: 1px solid rgba(52, 211, 153, 0.35);
+        color: #6ee7b7;
+        font-size: 10.5px;
+        font-weight: 500;
+        text-align: center;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex-shrink: 0;
+      }
+      .toast.show {
         display: block;
       }
       .card {
@@ -474,6 +507,7 @@
       </div>
 
       <div id="err-box" class="err-box"></div>
+      <div id="toast" class="toast"></div>
       <div id="card" class="card"></div>
 
       <div class="footer">

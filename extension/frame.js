@@ -19,7 +19,9 @@ const videoTitleEl = document.getElementById('video-title');
 const micPillBtn = document.getElementById('mic-pill');
 
 const errBoxEl = document.getElementById('err-box');
+const toastEl = document.getElementById('toast');
 const cardEl = document.getElementById('card');
+let toastTimer = null;
 
 let isOpen = true;
 let tabAudioActive = false;
@@ -101,13 +103,32 @@ function requestPageContext() {
   });
 }
 
+function showToast(msg) {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (!msg) {
+    toastEl.textContent = '';
+    toastEl.classList.remove('show');
+    return;
+  }
+  toastEl.textContent = String(msg);
+  toastEl.classList.add('show');
+  toastTimer = setTimeout(() => {
+    toastEl.classList.remove('show');
+    toastTimer = null;
+  }, 4000);
+}
+
 function updateResize() {
+  const showMcqCard = Boolean(latestInsight?.generatedMcq);
   window.parent.postMessage(
     {
       source: 'milo-ext',
       type: 'MILO_RESIZE',
-      width: latestInsight ? 276 : 256,
-      height: latestInsight ? 388 : 268,
+      width: showMcqCard ? 276 : 256,
+      height: showMcqCard ? 388 : 268,
     },
     '*'
   );
@@ -176,7 +197,20 @@ function renderStatus() {
 
 function renderCard() {
   cardEl.innerHTML = '';
-  if (!latestInsight) {
+
+  // Never show bulky text boxes for explanations — Milo speaks them cleanly out loud!
+  if (latestInsight?.savedNote) {
+    cardEl.classList.remove('show');
+    const msg = latestInsight.savedNote.appended
+      ? `Added to ${latestInsight.savedNote.title} ✓`
+      : `Saved: ${latestInsight.savedNote.title} ✓`;
+    showToast(msg);
+    latestInsight = null;
+    updateResize();
+    return;
+  }
+
+  if (!latestInsight || !latestInsight.generatedMcq || !Array.isArray(latestInsight.generatedMcq.options)) {
     cardEl.classList.remove('show');
     updateResize();
     return;
@@ -197,96 +231,46 @@ function renderCard() {
   });
   cardEl.appendChild(close);
 
-  if (latestInsight.savedNote) {
-    const title = document.createElement('p');
-    title.className = 'saved-title';
-    title.textContent = latestInsight.savedNote.appended
-      ? `Added to ${latestInsight.savedNote.title} ✓`
-      : `Saved: ${latestInsight.savedNote.title} ✓`;
-    const sub = document.createElement('p');
-    sub.className = 'saved-sub';
-    const count = Array.isArray(latestInsight.savedNote.concepts)
-      ? latestInsight.savedNote.concepts.length
-      : 0;
-    sub.textContent = latestInsight.savedNote.appended
-      ? `Updated note on localhost:3000 (${count} concepts)`
-      : `Synced to localhost:3000 (${count} concepts)`;
-    cardEl.appendChild(title);
-    cardEl.appendChild(sub);
-    updateResize();
-    return;
-  }
+  const mcq = latestInsight.generatedMcq;
+  const q = document.createElement('p');
+  q.className = 'mcq-q';
+  q.textContent = mcq.prompt || '';
+  cardEl.appendChild(q);
 
-  if (latestInsight.generatedMcq && Array.isArray(latestInsight.generatedMcq.options)) {
-    const mcq = latestInsight.generatedMcq;
-    const q = document.createElement('p');
-    q.className = 'mcq-q';
-    q.textContent = mcq.prompt || '';
-    cardEl.appendChild(q);
+  const optsWrap = document.createElement('div');
+  optsWrap.className = 'mcq-opts';
 
-    const optsWrap = document.createElement('div');
-    optsWrap.className = 'mcq-opts';
+  mcq.options.forEach((optText, idx) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'mcq-opt';
+    b.textContent = String(optText);
 
-    mcq.options.forEach((optText, idx) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'mcq-opt';
-      b.textContent = String(optText);
-
-      if (selectedOption !== null) {
-        b.disabled = true;
-        if (idx === mcq.correctOptionIndex) {
-          b.classList.add('correct');
-        } else if (idx === selectedOption) {
-          b.classList.add('wrong');
-        } else {
-          b.classList.add('dim');
-        }
+    if (selectedOption !== null) {
+      b.disabled = true;
+      if (idx === mcq.correctOptionIndex) {
+        b.classList.add('correct');
+      } else if (idx === selectedOption) {
+        b.classList.add('wrong');
       } else {
-        b.addEventListener('click', () => {
-          void handleSelectMcq(idx);
-        });
+        b.classList.add('dim');
       }
-      optsWrap.appendChild(b);
-    });
-
-    cardEl.appendChild(optsWrap);
-
-    if (mcqResult) {
-      const fb = document.createElement('p');
-      fb.className = mcqResult.isCorrect ? 'mcq-fb ok' : 'mcq-fb';
-      fb.textContent = mcqResult.feedback || '';
-      cardEl.appendChild(fb);
+    } else {
+      b.addEventListener('click', () => {
+        void handleSelectMcq(idx);
+      });
     }
-
-    updateResize();
-    return;
-  }
-
-  if (latestInsight.heardSummary) {
-    const heard = document.createElement('p');
-    heard.className = 'heard';
-    heard.textContent = `“${latestInsight.heardSummary}”`;
-    cardEl.appendChild(heard);
-  }
-
-  const txt = document.createElement('p');
-  txt.className = 'card-text';
-  txt.textContent = latestInsight.explanation || '';
-  cardEl.appendChild(txt);
-
-  const foot = document.createElement('div');
-  foot.className = 'card-foot';
-  const saveBtn = document.createElement('button');
-  saveBtn.type = 'button';
-  saveBtn.className = savedBrainId ? 'save-btn done' : 'save-btn';
-  saveBtn.disabled = Boolean(savedBrainId);
-  saveBtn.textContent = savedBrainId ? 'Saved ✓' : '+ Save';
-  saveBtn.addEventListener('click', () => {
-    void handleSaveToBrain(saveBtn);
+    optsWrap.appendChild(b);
   });
-  foot.appendChild(saveBtn);
-  cardEl.appendChild(foot);
+
+  cardEl.appendChild(optsWrap);
+
+  if (mcqResult) {
+    const fb = document.createElement('p');
+    fb.className = mcqResult.isCorrect ? 'mcq-fb ok' : 'mcq-fb';
+    fb.textContent = mcqResult.feedback || '';
+    cardEl.appendChild(fb);
+  }
 
   updateResize();
 }
@@ -359,7 +343,7 @@ async function speakText(text) {
     const res = await fetch(`${MILO_BASE_URL}/api/voice/speak`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: clean, voice: 'onyx' }),
+      body: JSON.stringify({ text: clean, voice: 'ash' }),
     });
     if (!res.ok) throw new Error('TTS fallback');
     if (!isOpen) {
@@ -726,14 +710,14 @@ async function runAction(intent, userQuestion) {
       pushContext(`Milo: ${latestInsight.explanation}`);
     }
 
-    analyzing = null;
-    renderCard();
-    renderStatus();
-
     const lineToSpeak =
       intent === 'quiz' && latestInsight.generatedMcq
         ? `${latestInsight.generatedMcq.prompt}`
         : data.spokenSummary || latestInsight.explanation;
+
+    analyzing = null;
+    renderCard();
+    renderStatus();
 
     if (lineToSpeak) {
       await speakText(lineToSpeak);
