@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Allow Microphone — Milo</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        width: 100%;
+        background: #0b0b0d;
+        color: #f4f2ec;
+        font-family: system-ui, -apple-system, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .card {
+        width: 300px;
+        background: #131316;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 20px;
+        padding: 24px 20px;
+        text-align: center;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      }
+      img {
+        width: 48px;
+        height: 48px;
+        border-radius: 9999px;
+        margin-bottom: 10px;
+      }
+      h1 {
+        font-family: Georgia, serif;
+        font-size: 20px;
+        font-weight: 400;
+        margin: 0 0 8px 0;
+      }
+      #status {
+        font-size: 12px;
+        color: rgba(244, 242, 236, 0.72);
+        line-height: 1.45;
+        margin: 0 0 14px 0;
+      }
+      #status.ok {
+        color: #34d399;
+      }
+      #status.err {
+        color: #fda4af;
+      }
+      #retry-btn {
+        display: none;
+        background: #f59e0b;
+        color: #0b0b0d;
+        border: 0;
+        border-radius: 9999px;
+        padding: 8px 18px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <img src="icon48.png" alt="Milo" />
+      <h1>Allow Microphone for Milo</h1>
+      <p id="status">Asking for microphone access...</p>
+      <button id="retry-btn" type="button">Try Again</button>
+    </div>
+    <script src="mic.js"></script>
+  </body>
+</html>
