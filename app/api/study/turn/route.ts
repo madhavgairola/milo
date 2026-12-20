@@ -183,7 +183,7 @@ export async function POST(req: NextRequest) {
     if (action === 'advance' || action === 'skip') {
       if (action === 'skip' && !session.stageResults[activeStage.id]?.completed) {
         session.stageResults[activeStage.id] = {
-          score: 35,
+          score: 0,
           completed: true,
           feedback: 'Skipped — flagged for revision.',
         };

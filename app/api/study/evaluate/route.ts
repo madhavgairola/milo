@@ -22,55 +22,96 @@ interface AiReportDraft {
   }>;
 }
 
-function buildDeterministicReport(session: StudySession): Omit<SessionReport, 'summaryDiff' | 'generatedAt'> {
-  const stageScores: Array<{ concept: string; score: number; completed: boolean }> = session.stages.map((st) => {
+interface DeterministicReportResult
+  extends Omit<SessionReport, 'summaryDiff' | 'generatedAt'> {
+  attemptedCount: number;
+  totalStages: number;
+}
+
+function buildDeterministicReport(session: StudySession): DeterministicReportResult {
+  const stageScores: Array<{
+    concept: string;
+    score: number;
+    completed: boolean;
+    attempted: boolean;
+    skipped: boolean;
+  }> = session.stages.map((st) => {
     const res = session.stageResults[st.id];
-    const turns = session.turns.filter((t) => t.stageId === st.id && t.speaker === 'user' && typeof t.turnScore === 'number');
+    const turns = session.turns.filter(
+      (t) => t.stageId === st.id && t.speaker === 'user' && typeof t.turnScore === 'number'
+    );
     const avgTurn =
-      turns.length > 0 ? Math.round(turns.reduce((a, b) => a + (b.turnScore || 0), 0) / turns.length) : null;
-    const score = res?.score ?? avgTurn ?? 60;
+      turns.length > 0
+        ? Math.round(turns.reduce((a, b) => a + (b.turnScore || 0), 0) / turns.length)
+        : null;
+    const skipped = Boolean(res?.feedback?.toLowerCase().startsWith('skipped'));
+    const attempted = Boolean(
+      !skipped && (turns.length > 0 || (res && typeof res.selectedOption === 'number'))
+    );
+    const score = !attempted || skipped ? 0 : (res?.score ?? avgTurn ?? 0);
     return {
       concept: st.concept,
       score,
       completed: Boolean(res?.completed || turns.length > 0),
+      attempted,
+      skipped,
     };
   });
 
   // For Teach Milo, incorporate checkpoint completion rate
   if (session.mode === 'teach-milo' && session.stages[0]?.checkpoints?.length) {
     const cps = session.stages[0].checkpoints;
-    const clearedRatio = cps.filter((c) => c.cleared).length / cps.length;
-    const baseScore = stageScores[0]?.score ?? 65;
+    const clearedCount = cps.filter((c) => c.cleared).length;
+    const clearedRatio = clearedCount / cps.length;
+    const baseAttempted = stageScores[0]?.attempted ?? false;
+    const baseScore = stageScores[0]?.score ?? 0;
     const combined = Math.round(baseScore * 0.5 + clearedRatio * 100 * 0.5);
     stageScores.splice(
       0,
       stageScores.length,
       ...cps.map((cp) => ({
         concept: cp.label,
-        score: cp.cleared ? Math.max(82, combined) : Math.min(58, combined),
+        score:
+          clearedCount === 0 && !baseAttempted
+            ? 0
+            : cp.cleared
+            ? Math.max(82, combined)
+            : Math.min(45, combined),
         completed: cp.cleared,
+        attempted: cp.cleared || baseAttempted,
+        skipped: !cp.cleared && !baseAttempted,
       }))
     );
   }
 
+  const totalStages = stageScores.length;
+  const attemptedCount = stageScores.filter((s) => s.attempted && !s.skipped).length;
+
   const hintPenalty = Math.min(12, session.hintsUsed * 3);
   const rawAvg =
-    stageScores.length > 0
-      ? Math.round(stageScores.reduce((acc, s) => acc + s.score, 0) / stageScores.length)
-      : 70;
-  const overallScore = Math.max(15, Math.min(100, rawAvg - hintPenalty));
+    totalStages > 0
+      ? Math.round(stageScores.reduce((acc, s) => acc + s.score, 0) / totalStages)
+      : 0;
+  const overallScore = Math.max(0, Math.min(100, rawAvg - hintPenalty));
 
-  const mastered = stageScores.filter((s) => s.score >= 78).map((s) => s.concept);
-  const shaky = stageScores.filter((s) => s.score >= 55 && s.score < 78).map((s) => s.concept);
+  const mastered = stageScores
+    .filter((s) => s.attempted && !s.skipped && s.score >= 78)
+    .map((s) => s.concept);
+  const shaky = stageScores
+    .filter((s) => s.attempted && !s.skipped && s.score >= 55 && s.score < 78)
+    .map((s) => s.concept);
   const needsRevision = stageScores
-    .filter((s) => s.score < 55)
+    .filter((s) => !s.attempted || s.skipped || s.score < 55)
     .map((s) => ({
       concept: s.concept,
-      takeaway: `Review the core mechanism and trade-offs behind ${s.concept} in ${session.noteTitles[0] || 'your notes'}.`,
+      takeaway:
+        !s.attempted || s.skipped
+          ? `Skipped/unanswered — review the core mechanism behind ${s.concept} in ${session.noteTitles[0] || 'your notes'}.`
+          : `Review the core mechanism and trade-offs behind ${s.concept} in ${session.noteTitles[0] || 'your notes'}.`,
       sourceNote: session.noteTitles[0],
     }));
 
-  // Ensure watchlist items appear if nothing was <55
+  // Ensure watchlist items appear if not already mastered or flagged
   for (const w of session.revisionWatchlist) {
     if (!mastered.includes(w.concept) && !needsRevision.some((n) => n.concept === w.concept)) {
       needsRevision.push({
@@ -82,15 +123,23 @@ function buildDeterministicReport(session: StudySession): Omit<SessionReport, 's
   }
 
   const bridgedStages = session.stages.filter((s) => s.bridgedFromNote);
-  const crossTopicConnections = bridgedStages.map((s) => ({
-    fromTopic: s.concept,
-    toTopic: s.bridgedFromNote!,
-    status: (session.stageResults[s.id]?.score ?? 0) >= 65 ? ('bridged' as const) : ('missed' as const),
-    note: `Connected ${s.concept} with ${s.bridgedFromNote}.`,
-  }));
+  const crossTopicConnections = bridgedStages.map((s) => {
+    const match = stageScores.find((sc) => sc.concept === s.concept);
+    const isBridged = Boolean(match && match.attempted && !match.skipped && match.score >= 65);
+    return {
+      fromTopic: s.concept,
+      toTopic: s.bridgedFromNote!,
+      status: isBridged ? ('bridged' as const) : ('missed' as const),
+      note: isBridged
+        ? `Connected ${s.concept} with ${s.bridgedFromNote}.`
+        : `Missed the connection between ${s.concept} and ${s.bridgedFromNote}.`,
+    };
+  });
 
   const verdict =
-    overallScore >= 85
+    attemptedCount === 0
+      ? 'Not Attempted'
+      : overallScore >= 85
       ? 'High Mastery'
       : overallScore >= 70
       ? 'Solid Foundation'
@@ -98,19 +147,27 @@ function buildDeterministicReport(session: StudySession): Omit<SessionReport, 's
       ? 'Developing Understanding'
       : 'Needs Focused Review';
 
+  const miloDebrief =
+    attemptedCount === 0
+      ? 'You ended the session before answering any questions, so every topic here has been flagged for revision on your map.'
+      : overallScore < 40 && attemptedCount < totalStages
+      ? `You only got through ${attemptedCount} of ${totalStages} stages, so the missed and skipped topics are flagged for your next drill.`
+      : overallScore >= 78
+      ? `Strong work on ${session.title}! You explained the core ideas clearly and handled follow-ups well.`
+      : `Good effort on ${session.title}. Locking down the concepts flagged below will sharpen your recall significantly.`;
+
   return {
     sessionId: session.id,
     overallScore,
     verdict,
-    miloDebrief:
-      overallScore >= 78
-        ? `Strong work on ${session.title}! You explained the core ideas clearly and handled follow-ups well.`
-        : `Good effort on ${session.title}. Locking down the concepts flagged below will sharpen your recall significantly.`,
+    miloDebrief,
     conceptRadar: stageScores.slice(0, 6).map((s) => ({ concept: s.concept, score: s.score })),
     mastered,
     shaky,
     needsRevision,
     crossTopicConnections,
+    attemptedCount,
+    totalStages,
   };
 }
 
@@ -144,13 +201,17 @@ export async function POST(req: NextRequest) {
       .slice(0, 9000);
 
     const systemPrompt = `You are Milo's Post-Session Evaluator.
-Analyze the student's actual answers, scores, hints used, and notes to write an accurate, encouraging, specific Mastery Report.
-Use the deterministic baseline score (${deterministic.overallScore}%) as your anchor so scores stay fair and consistent with turn telemetry.
+Analyze the student's actual answers, scores, hints used, and notes to write an accurate, honest, specific Mastery Report.
+STRICT GROUNDING RULE (CRITICAL):
+- Use the deterministic baseline score (${deterministic.overallScore}%) and deterministic concept lists as absolute truth.
+- NEVER praise, compliment, or claim mastery for unanswered or skipped concepts.
+- If stages were skipped or unanswered, explicitly reflect that honestly in "miloDebrief" without inventing fake student progress.
+- Keep your "needsRevision" takeaway text crisp and grounded in the student's notes.
 
 Return ONLY valid JSON:
 {
-  "verdict": "2-3 word headline e.g. Strong Conceptual Grip",
-  "miloDebrief": "2 crisp, personal sentences from Milo referencing what the student nailed and what to tighten next",
+  "verdict": "2-3 word headline matching the score",
+  "miloDebrief": "2 crisp, honest sentences from Milo referencing only what was actually answered and what was missed/skipped",
   "conceptRadar": [{ "concept": "Short Name", "score": 0-100 }],
   "mastered": ["Concept 1"],
   "shaky": ["Concept 2"],
@@ -163,57 +224,73 @@ Return ONLY valid JSON:
 }`;
 
     const userPrompt = `Session: ${session.title} (Mode: ${session.mode}, Hints Used: ${session.hintsUsed})
+Attempted Stages: ${deterministic.attemptedCount}/${deterministic.totalStages}
+Deterministic Overall Score: ${deterministic.overallScore}%
 Deterministic Stage Scores: ${JSON.stringify(deterministic.conceptRadar)}
+Deterministic Mastered: ${JSON.stringify(deterministic.mastered)}
+Deterministic Shaky: ${JSON.stringify(deterministic.shaky)}
+Deterministic Needs Revision: ${JSON.stringify(deterministic.needsRevision.map((r) => r.concept))}
 Notes Studied: ${selectedNotes.map((n) => `${n.title}: ${n.summary}`).join('\n')}
 Global summary.md:\n${summaryMd.slice(0, 2000)}
 
 Transcript:\n${transcriptDigest}`;
 
-    const aiDraft = await callJsonModel<AiReportDraft>(
-      systemPrompt,
-      userPrompt,
-      {
-        verdict: deterministic.verdict,
-        miloDebrief: deterministic.miloDebrief,
-        conceptRadar: deterministic.conceptRadar,
-        mastered: deterministic.mastered,
-        shaky: deterministic.shaky,
-        needsRevision: deterministic.needsRevision,
-        crossTopicConnections: deterministic.crossTopicConnections,
-      },
-      undefined,
-      0.25
-    );
+    const aiDraft =
+      deterministic.attemptedCount === 0
+        ? null
+        : await callJsonModel<AiReportDraft>(
+            systemPrompt,
+            userPrompt,
+            {
+              verdict: deterministic.verdict,
+              miloDebrief: deterministic.miloDebrief,
+              conceptRadar: deterministic.conceptRadar,
+              mastered: deterministic.mastered,
+              shaky: deterministic.shaky,
+              needsRevision: deterministic.needsRevision,
+              crossTopicConnections: deterministic.crossTopicConnections,
+            },
+            undefined,
+            0.2
+          );
+
+    const aiTakeawayByConcept = new Map<string, { takeaway: string; sourceNote?: string }>();
+    if (aiDraft && Array.isArray(aiDraft.needsRevision)) {
+      for (const item of aiDraft.needsRevision) {
+        const key = String(item.concept || '').toLowerCase().trim();
+        if (key && item.takeaway) {
+          aiTakeawayByConcept.set(key, {
+            takeaway: String(item.takeaway),
+            sourceNote: item.sourceNote ? String(item.sourceNote) : undefined,
+          });
+        }
+      }
+    }
 
     const reportBase: SessionReport = {
       sessionId: session.id,
       overallScore: deterministic.overallScore,
-      verdict: aiDraft.verdict || deterministic.verdict,
-      miloDebrief: aiDraft.miloDebrief || deterministic.miloDebrief,
-      conceptRadar:
-        Array.isArray(aiDraft.conceptRadar) && aiDraft.conceptRadar.length >= 2
-          ? aiDraft.conceptRadar.slice(0, 6).map((c) => ({
-              concept: String(c.concept).slice(0, 28),
-              score: Math.max(0, Math.min(100, Math.round(Number(c.score) || 60))),
-            }))
-          : deterministic.conceptRadar,
-      mastered: Array.isArray(aiDraft.mastered) ? aiDraft.mastered.map(String) : deterministic.mastered,
-      shaky: Array.isArray(aiDraft.shaky) ? aiDraft.shaky.map(String) : deterministic.shaky,
-      needsRevision: Array.isArray(aiDraft.needsRevision)
-        ? aiDraft.needsRevision.map((r) => ({
-            concept: String(r.concept),
-            takeaway: String(r.takeaway),
-            sourceNote: r.sourceNote ? String(r.sourceNote) : session.noteTitles[0],
-          }))
-        : deterministic.needsRevision,
-      crossTopicConnections: Array.isArray(aiDraft.crossTopicConnections)
-        ? aiDraft.crossTopicConnections.map((c) => ({
-            fromTopic: String(c.fromTopic),
-            toTopic: String(c.toTopic),
-            status: c.status === 'missed' ? 'missed' : 'bridged',
-            note: String(c.note),
-          }))
-        : deterministic.crossTopicConnections,
+      verdict:
+        deterministic.attemptedCount === 0
+          ? deterministic.verdict
+          : aiDraft?.verdict || deterministic.verdict,
+      miloDebrief:
+        deterministic.attemptedCount === 0
+          ? deterministic.miloDebrief
+          : aiDraft?.miloDebrief || deterministic.miloDebrief,
+      conceptRadar: deterministic.conceptRadar,
+      mastered: deterministic.mastered,
+      shaky: deterministic.shaky,
+      needsRevision: deterministic.needsRevision.map((r) => {
+        const key = r.concept.toLowerCase().trim();
+        const match = aiTakeawayByConcept.get(key);
+        return {
+          concept: r.concept,
+          takeaway: match?.takeaway || r.takeaway,
+          sourceNote: match?.sourceNote || r.sourceNote || session.noteTitles[0],
+        };
+      }),
+      crossTopicConnections: deterministic.crossTopicConnections,
       summaryDiff: { added: [], updated: [] },
       generatedAt: new Date().toISOString(),
     };
