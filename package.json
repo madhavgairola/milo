@@ -1,6 +1,7 @@
 {
   "name": "milo-study-partner",
   "version": "1.0.0",
+  "description": "Voice-first AI study partner with persistent memory, a live knowledge map, interactive whiteboard drills, and a Chrome extension.",
   "private": true,
   "scripts": {
     "dev": "next dev",
