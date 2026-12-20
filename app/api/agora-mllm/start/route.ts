@@ -58,7 +58,8 @@ export async function POST(req: NextRequest) {
     const activeStage = session.stages[session.currentStageIndex] || session.stages[0];
 
     const agentUid = 9991;
-    const channelName = `milo_${sessionId.replace(/[^a-zA-Z0-9]/g, '_')}`.slice(0, 60);
+    const suffix = Math.random().toString(36).slice(2, 7);
+    const channelName = `milo_${sessionId.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 46)}_${suffix}`;
     const candidateToken = buildRtcToken(appId, appCertificate, channelName, Number(candidateUid));
     const agentToken = buildRtcToken(appId, appCertificate, channelName, agentUid);
 

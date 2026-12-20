@@ -126,8 +126,6 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
   const [dictating, setDictating] = useState(false);
 
   const agentIdRef = useRef<string | null>(null);
-  const agentSpeakingRef = useRef(false);
-  const lastAgentSpokeAtRef = useRef(0);
   const lastStageChangeAtRef = useRef(Date.now());
   const submittingRef = useRef(false);
   const lockedMcqStageIdRef = useRef<string | null>(null);
@@ -218,7 +216,16 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
           body: JSON.stringify({ sessionId: initialSession.id, candidateUid }),
         });
         const data = await res.json();
-        if (cancelled) return;
+        if (cancelled) {
+          if (data?.agent_id) {
+            fetch('/api/agora-mllm/stop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ agent_id: data.agent_id }),
+            }).catch(() => {});
+          }
+          return;
+        }
 
         if (!data.available) {
           setVoiceStatus('fallback');
@@ -228,23 +235,14 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
 
         agentIdRef.current = data.agent_id;
         await startAgoraVoice(data.app_id, data.channel_name, candidateUid, data.candidate_token, {
-          onRemoteAudioLevel: (lvl) => {
-            const speakingNow = lvl > 10;
-            if (speakingNow) lastAgentSpokeAtRef.current = Date.now();
-            agentSpeakingRef.current = speakingNow;
-            setAgentSpeaking(lvl > 15);
-          },
+          onRemoteAudioLevel: (lvl) => setAgentSpeaking(lvl > 15),
           onTranscript: (speaker, text, isFinal) => {
             if (speaker === 'user' && isFinal && text.trim().length >= 1 && !pausedRef.current) {
               const spoken = text.trim();
               const now = Date.now();
 
-              // Echo & stage-transition gate: ignore transcripts while Milo is speaking or just finished, or right after switching stages
-              if (
-                agentSpeakingRef.current ||
-                now - lastAgentSpokeAtRef.current < 750 ||
-                now - lastStageChangeAtRef.current < 900
-              ) {
+              // Ignore echoed system injections and stale chunks right after stage switch
+              if (/^\[/.test(spoken) || now - lastStageChangeAtRef.current < 500) {
                 return;
               }
 
@@ -320,7 +318,21 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
             }
           },
         });
-        if (!cancelled) setVoiceStatus('live');
+        if (cancelled) {
+          stopAgoraVoice().catch(() => {});
+          if (data?.agent_id) {
+            fetch('/api/agora-mllm/stop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ agent_id: data.agent_id }),
+            }).catch(() => {});
+          }
+          if (agentIdRef.current === data?.agent_id) {
+            agentIdRef.current = null;
+          }
+          return;
+        }
+        setVoiceStatus('live');
       } catch (err: any) {
         if (!cancelled) {
           setVoiceStatus('fallback');
@@ -329,20 +341,25 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
       }
     };
 
-    bootVoice();
+    const bootTimer = setTimeout(() => {
+      void bootVoice();
+    }, 120);
 
     return () => {
       cancelled = true;
+      clearTimeout(bootTimer);
       if (autoAdvanceTimerRef.current) {
         clearTimeout(autoAdvanceTimerRef.current);
         autoAdvanceTimerRef.current = null;
       }
       stopAgoraVoice().catch(() => {});
-      if (agentIdRef.current) {
+      const activeAgentId = agentIdRef.current;
+      agentIdRef.current = null;
+      if (activeAgentId) {
         fetch('/api/agora-mllm/stop', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agent_id: agentIdRef.current }),
+          body: JSON.stringify({ agent_id: activeAgentId }),
         }).catch(() => {});
       }
     };

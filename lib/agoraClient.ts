@@ -29,8 +29,26 @@ export async function startAgoraVoice(
   token: string,
   handlers: AgoraVoiceHandlers
 ): Promise<IAgoraRTCClient> {
+  await stopAgoraVoice().catch(() => {});
+
   const AgoraRTC = await getAgoraRTC();
   AgoraRTC.setLogLevel(3);
+
+  AgoraRTC.onAutoplayFailed = () => {
+    const resume = () => {
+      remoteAudioTracks.forEach((track) => {
+        try {
+          track.play();
+        } catch {
+          // ignore
+        }
+      });
+      window.removeEventListener('pointerdown', resume);
+      window.removeEventListener('keydown', resume);
+    };
+    window.addEventListener('pointerdown', resume, { once: true });
+    window.addEventListener('keydown', resume, { once: true });
+  };
 
   const client = AgoraRTC.createClient({ mode: 'rtc', codec: 'vp8' });
   rtcClient = client;
@@ -55,7 +73,6 @@ export async function startAgoraVoice(
   });
 
   const streamChunkMap = new Map<string, { parts: string[]; total: number }>();
-  const seenFinalUserTurns = new Set<string>();
   let lastFinalUserText = '';
   let lastFinalUserTs = 0;
 
@@ -120,22 +137,17 @@ export async function startAgoraVoice(
         }
       }
 
-      const isFinal = Boolean(data.is_final ?? data.final ?? false);
+      const isFinal = Boolean(data.is_final ?? data.final ?? (data.turn_status === 1));
       const cleanText = String(data.text).trim();
 
+      // Drop echoed agentThink system injections (e.g. [USER LOCKED IN OPTION ...], [STAGE TRANSITION], [ANTI-SPOILER GUARD])
+      if (speaker === 'user' && /^\[/.test(cleanText)) {
+        return;
+      }
+
       if (speaker === 'user' && isFinal) {
-        const rawTurnId = data.turn_id ?? data.message_id;
-        if (rawTurnId !== undefined && rawTurnId !== null && String(rawTurnId) !== '') {
-          const turnKey = String(rawTurnId);
-          if (seenFinalUserTurns.has(turnKey)) return;
-          seenFinalUserTurns.add(turnKey);
-          if (seenFinalUserTurns.size > 100) {
-            const oldest = seenFinalUserTurns.values().next().value;
-            if (oldest !== undefined) seenFinalUserTurns.delete(oldest);
-          }
-        }
         const now = Date.now();
-        if (cleanText.toLowerCase() === lastFinalUserText.toLowerCase() && now - lastFinalUserTs < 2500) {
+        if (cleanText.toLowerCase() === lastFinalUserText.toLowerCase() && now - lastFinalUserTs < 2000) {
           return;
         }
         lastFinalUserText = cleanText;
@@ -149,7 +161,11 @@ export async function startAgoraVoice(
   });
 
   await client.join(appId, channel, token, uid);
-  localMicTrack = await AgoraRTC.createMicrophoneAudioTrack();
+  localMicTrack = await AgoraRTC.createMicrophoneAudioTrack({
+    AEC: true,
+    ANS: true,
+    AGC: true,
+  });
   await client.publish([localMicTrack]);
 
   handlers.onConnectionChange?.(true);
