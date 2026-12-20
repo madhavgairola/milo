@@ -8,7 +8,7 @@ import type { MiloMood } from '@/lib/db';
 
 interface MiloCompanionCardProps {
   mood: MiloMood;
-  caption: string;
+  caption?: string;
   isSpeaking?: boolean;
   isListening?: boolean;
   voiceActive?: boolean;
@@ -59,7 +59,6 @@ const MOOD_META: Record<
 
 export default function MiloCompanionCard({
   mood,
-  caption,
   isSpeaking = false,
   isListening = false,
   voiceActive = false,
@@ -106,13 +105,6 @@ export default function MiloCompanionCard({
         <div className="relative z-10 w-full h-full">
           <PiixpalMascot scale={3} contained className="w-full h-full" />
         </div>
-      </div>
-
-      {/* Live Subtitle Caption */}
-      <div className="rounded-xl bg-obsidian-elevated/80 border border-hairline px-3.5 py-2.5">
-        <p className="text-xs leading-relaxed text-ivory/90 line-clamp-4">
-          {caption || 'Ready whenever you are.'}
-        </p>
       </div>
     </div>
   );

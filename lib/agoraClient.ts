@@ -55,6 +55,9 @@ export async function startAgoraVoice(
   });
 
   const streamChunkMap = new Map<string, { parts: string[]; total: number }>();
+  const seenFinalUserTurns = new Set<string>();
+  let lastFinalUserText = '';
+  let lastFinalUserTs = 0;
 
   client.on('stream-message', (_uid: number, payload: Uint8Array) => {
     try {
@@ -94,17 +97,52 @@ export async function startAgoraVoice(
       }
 
       const data = JSON.parse(jsonStr);
-      if (data?.text) {
-        const numUid = Number(data.uid);
-        const speaker =
-          data.object === 'assistant.transcription' || numUid === 9991 || numUid === 9999
-            ? 'milo'
-            : 'user';
-        const isFinal = Boolean(
-          data.is_final ?? data.final ?? (data.object === 'user.transcription' ? data.final : false)
-        );
-        handlers.onTranscript(speaker, String(data.text), isFinal);
+      if (typeof data?.text !== 'string' || !data.text.trim()) return;
+
+      let speaker: 'user' | 'milo' | null = null;
+      if (typeof data.object === 'string') {
+        if (data.object === 'user.transcription') {
+          speaker = 'user';
+        } else if (data.object === 'assistant.transcription') {
+          speaker = 'milo';
+        } else {
+          // Ignore non-transcription control/assistant objects (e.g. message.interrupt, message.state, message.metrics, assistant.text)
+          return;
+        }
+      } else {
+        const msgUid = Number(data.uid ?? data.user_id);
+        if (msgUid === Number(uid)) {
+          speaker = 'user';
+        } else if (msgUid === 9991 || msgUid === 9999) {
+          speaker = 'milo';
+        } else {
+          return;
+        }
       }
+
+      const isFinal = Boolean(data.is_final ?? data.final ?? false);
+      const cleanText = String(data.text).trim();
+
+      if (speaker === 'user' && isFinal) {
+        const rawTurnId = data.turn_id ?? data.message_id;
+        if (rawTurnId !== undefined && rawTurnId !== null && String(rawTurnId) !== '') {
+          const turnKey = String(rawTurnId);
+          if (seenFinalUserTurns.has(turnKey)) return;
+          seenFinalUserTurns.add(turnKey);
+          if (seenFinalUserTurns.size > 100) {
+            const oldest = seenFinalUserTurns.values().next().value;
+            if (oldest !== undefined) seenFinalUserTurns.delete(oldest);
+          }
+        }
+        const now = Date.now();
+        if (cleanText.toLowerCase() === lastFinalUserText.toLowerCase() && now - lastFinalUserTs < 2500) {
+          return;
+        }
+        lastFinalUserText = cleanText;
+        lastFinalUserTs = now;
+      }
+
+      handlers.onTranscript(speaker, cleanText, isFinal);
     } catch {
       // Ignore non-JSON control messages
     }

@@ -376,68 +376,76 @@ async function speakText(text) {
   }
 }
 
-const MCQ_STOP_WORDS = new Set([
-  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'are', 'was', 'were',
-  'have', 'has', 'had', 'not', 'but', 'can', 'will', 'all', 'its', 'into',
-  'over', 'more', 'most', 'only', 'than', 'then', 'when', 'what', 'which',
-  'option', 'answer', 'choice', 'think', 'about', 'because', 'they', 'their',
-]);
+function tokenToMcqIndex(token) {
+  switch (String(token || '').toLowerCase()) {
+    case 'a':
+    case '1':
+    case 'one':
+      return 0;
+    case 'b':
+    case '2':
+    case 'two':
+      return 1;
+    case 'c':
+    case '3':
+    case 'three':
+      return 2;
+    case 'd':
+    case '4':
+    case 'four':
+      return 3;
+    default:
+      return null;
+  }
+}
 
 function matchSpokenMcqOption(spoken, options) {
   if (!Array.isArray(options) || options.length === 0) return null;
-  const clean = String(spoken || '').trim();
-  if (!clean) return null;
+  const raw = String(spoken || '').trim();
+  if (!raw) return null;
 
-  const hasExplicitVerb = /\b(pick|choose|select|go\s+with|lock\s+in)\b/i.test(clean);
+  const hasExplicitVerb = /\b(pick|choose|select|lock\s+in|go\s+with|final\s+answer|my\s+answer\s+is)\b/i.test(raw);
   if (
-    (/\b(is it|could it be|might it be|what about|why not|tell me|give me)\b/i.test(clean) ||
-      clean.endsWith('?')) &&
+    (raw.endsWith('?') ||
+      /\b(is it|could it be|might it be|what about|why not|tell me|give me|not sure|maybe|wait|explain|hint|confused|think about)\b/i.test(
+        raw
+      )) &&
     !hasExplicitVerb
   ) {
     return null;
   }
 
-  const patterns = [
-    [0, /\b(option\s*(a|1|one)|number\s*(1|one)|first\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(a|1|one))\b|^([a1])\.?$/i],
-    [1, /\b(option\s*(b|2|two)|number\s*(2|two)|second\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(b|2|two))\b|^([b2])\.?$/i],
-    [2, /\b(option\s*(c|3|three)|number\s*(3|three)|third\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(c|3|three))\b|^([c3])\.?$/i],
-    [3, /\b(option\s*(d|4|four)|number\s*(4|four)|(fourth|last)\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(d|4|four))\b|^([d4])\.?$/i],
-  ];
+  const clean = raw.replace(/[.!,]+$/g, '').trim();
+  if (!clean) return null;
+  const words = clean.split(/\s+/).filter(Boolean);
 
-  for (const [idx, re] of patterns) {
-    if (re.test(clean) && idx < options.length) return idx;
+  // Form A: explicit action command
+  const formA = clean.match(
+    /\b(?:pick|choose|select|lock\s+in|go\s+with|final\s+answer\s+is|my\s+answer\s+is)\s+(?:option\s+|number\s+)?(a|b|c|d|1|2|3|4|one|two|three|four)\b/i
+  );
+  if (formA) {
+    const idx = tokenToMcqIndex(formA[1]);
+    return idx !== null && idx < options.length ? idx : null;
   }
 
-  const tokenize = (s) =>
-    String(s || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter((w) => w.length >= 3 && !MCQ_STOP_WORDS.has(w));
+  // Form B: short direct option utterance (<= 4 words)
+  if (words.length <= 4) {
+    const formB1 = clean.match(
+      /^(?:(?:it'?s|answer\s+is)\s+)?(?:option|number)\s+(a|b|c|d|1|2|3|4|one|two|three|four)$/i
+    );
+    if (formB1) {
+      const idx = tokenToMcqIndex(formB1[1]);
+      return idx !== null && idx < options.length ? idx : null;
+    }
 
-  const spokenWords = new Set(tokenize(clean));
-  if (spokenWords.size === 0) return null;
-
-  const ranked = options
-    .map((opt, idx) => {
-      const optWords = Array.from(new Set(tokenize(opt)));
-      if (optWords.length === 0) return { idx, overlap: 0, ratio: 0 };
-      let overlap = 0;
-      for (const w of optWords) {
-        if (spokenWords.has(w)) overlap++;
+    const formB2 = clean.match(/^(?:it'?s\s+)?(a|b|c|d|1|2|3|4)$/i);
+    if (formB2) {
+      if (words.length === 1 && formB2[1].toLowerCase() === 'a') {
+        return null;
       }
-      return { idx, overlap, ratio: overlap / optWords.length };
-    })
-    .sort((a, b) => b.overlap - a.overlap || b.ratio - a.ratio);
-
-  const best = ranked[0];
-  const second = ranked[1] || { overlap: 0, ratio: 0 };
-  if (
-    best &&
-    (best.overlap >= 2 || best.ratio >= 0.45) &&
-    best.overlap > second.overlap * 1.4
-  ) {
-    return best.idx;
+      const idx = tokenToMcqIndex(formB2[1]);
+      return idx !== null && idx < options.length ? idx : null;
+    }
   }
 
   return null;

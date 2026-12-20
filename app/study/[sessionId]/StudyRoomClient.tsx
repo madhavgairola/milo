@@ -31,73 +31,77 @@ interface StudyRoomClientProps {
   initialSession: StudySession;
 }
 
-const MCQ_STOP_WORDS = new Set([
-  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'are', 'was', 'were',
-  'have', 'has', 'had', 'not', 'but', 'can', 'will', 'all', 'its', 'into',
-  'over', 'more', 'most', 'only', 'than', 'then', 'when', 'what', 'which',
-  'option', 'answer', 'choice', 'think', 'about', 'because', 'they', 'their',
-]);
+function tokenToMcqIndex(token: string): number | null {
+  switch (token.toLowerCase()) {
+    case 'a':
+    case '1':
+    case 'one':
+      return 0;
+    case 'b':
+    case '2':
+    case 'two':
+      return 1;
+    case 'c':
+    case '3':
+    case 'three':
+      return 2;
+    case 'd':
+    case '4':
+    case 'four':
+      return 3;
+    default:
+      return null;
+  }
+}
 
 function matchSpokenMcqOption(spoken: string, options?: string[]): number | null {
   if (!options || options.length === 0) return null;
-  const clean = spoken.trim();
-  if (!clean) return null;
+  const raw = spoken.trim();
+  if (!raw) return null;
 
-  const hasExplicitVerb = /\b(pick|choose|select|go\s+with|lock\s+in)\b/i.test(clean);
+  const hasExplicitVerb = /\b(pick|choose|select|lock\s+in|go\s+with|final\s+answer|my\s+answer\s+is)\b/i.test(raw);
   if (
-    (/\b(is it|could it be|might it be|what about|why not|tell me|give me)\b/i.test(clean) ||
-      clean.endsWith('?')) &&
+    (raw.endsWith('?') ||
+      /\b(is it|could it be|might it be|what about|why not|tell me|give me|not sure|maybe|wait|explain|hint|confused|think about)\b/i.test(
+        raw
+      )) &&
     !hasExplicitVerb
   ) {
     return null;
   }
 
-  const patterns: Array<[number, RegExp]> = [
-    [0, /\b(option\s*(a|1|one)|number\s*(1|one)|first\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(a|1|one))\b|^([a1])\.?$/i],
-    [1, /\b(option\s*(b|2|two)|number\s*(2|two)|second\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(b|2|two))\b|^([b2])\.?$/i],
-    [2, /\b(option\s*(c|3|three)|number\s*(3|three)|third\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(c|3|three))\b|^([c3])\.?$/i],
-    [3, /\b(option\s*(d|4|four)|number\s*(4|four)|(fourth|last)\s*(one|option|choice)?|(it'?s|answer\s+is|pick|choose|select|go\s+with|lock\s+in)\s+(option\s*)?(d|4|four))\b|^([d4])\.?$/i],
-  ];
+  const clean = raw.replace(/[.!,]+$/g, '').trim();
+  if (!clean) return null;
+  const words = clean.split(/\s+/).filter(Boolean);
 
-  for (const [idx, re] of patterns) {
-    if (re.test(clean) && idx < options.length) {
-      return idx;
-    }
+  // Form A: explicit action command
+  const formA = clean.match(
+    /\b(?:pick|choose|select|lock\s+in|go\s+with|final\s+answer\s+is|my\s+answer\s+is)\s+(?:option\s+|number\s+)?(a|b|c|d|1|2|3|4|one|two|three|four)\b/i
+  );
+  if (formA) {
+    const idx = tokenToMcqIndex(formA[1]);
+    return idx !== null && idx < options.length ? idx : null;
   }
 
-  // Semantic keyword overlap fallback when user speaks the option phrasing directly
-  const tokenize = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter((w) => w.length >= 3 && !MCQ_STOP_WORDS.has(w));
-
-  const spokenWords = new Set(tokenize(clean));
-  if (spokenWords.size === 0) return null;
-
-  const scores = options.map((opt) => {
-    const optWords = Array.from(new Set(tokenize(opt)));
-    if (optWords.length === 0) return { overlap: 0, ratio: 0 };
-    let overlap = 0;
-    for (const w of optWords) {
-      if (spokenWords.has(w)) overlap++;
+  // Form B: short direct option utterance (<= 4 words)
+  if (words.length <= 4) {
+    const formB1 = clean.match(
+      /^(?:(?:it'?s|answer\s+is)\s+)?(?:option|number)\s+(a|b|c|d|1|2|3|4|one|two|three|four)$/i
+    );
+    if (formB1) {
+      const idx = tokenToMcqIndex(formB1[1]);
+      return idx !== null && idx < options.length ? idx : null;
     }
-    return { overlap, ratio: overlap / optWords.length };
-  });
 
-  const ranked = scores
-    .map((s, idx) => ({ idx, ...s }))
-    .sort((a, b) => b.overlap - a.overlap || b.ratio - a.ratio);
-
-  const best = ranked[0];
-  const second = ranked[1] || { overlap: 0, ratio: 0 };
-  if (
-    best &&
-    (best.overlap >= 2 || best.ratio >= 0.45) &&
-    best.overlap > second.overlap * 1.4
-  ) {
-    return best.idx;
+    const formB2 = clean.match(/^(?:it'?s\s+)?(a|b|c|d|1|2|3|4)$/i);
+    if (formB2) {
+      // Avoid matching lone filler utterance "a"
+      if (words.length === 1 && formB2[1].toLowerCase() === 'a') {
+        return null;
+      }
+      const idx = tokenToMcqIndex(formB2[1]);
+      return idx !== null && idx < options.length ? idx : null;
+    }
   }
 
   return null;
@@ -117,12 +121,16 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
   // Voice state (Agora Gemini Live + graceful SpeechRecognition fallback)
   const [voiceStatus, setVoiceStatus] = useState<'off' | 'connecting' | 'live' | 'fallback'>('off');
   const [voiceBanner, setVoiceBanner] = useState<string | null>(null);
-  const [liveMiloCaption, setLiveMiloCaption] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [agentSpeaking, setAgentSpeaking] = useState(false);
   const [dictating, setDictating] = useState(false);
 
   const agentIdRef = useRef<string | null>(null);
+  const agentSpeakingRef = useRef(false);
+  const lastAgentSpokeAtRef = useRef(0);
+  const lastStageChangeAtRef = useRef(Date.now());
+  const submittingRef = useRef(false);
+  const lockedMcqStageIdRef = useRef<string | null>(null);
   const recognitionRef = useRef<any>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const screenBuddyRef = useRef<ScreenBuddyHandle | null>(null);
@@ -141,13 +149,18 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
     stageCompletedRef.current = Boolean(stageResult?.completed);
   }, [activeStage, stageResult?.completed]);
   const stageTurns = session.turns.filter((t) => t.stageId === activeStage?.id);
-  const latestMiloTurn =
-    [...stageTurns].reverse().find((t) => t.speaker === 'milo') ||
-    [...session.turns].reverse().find((t) => t.speaker === 'milo');
 
   const isLastStage = session.currentStageIndex >= session.stages.length - 1;
   const isLastStageRef = useRef(isLastStage);
   const autoAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    lastStageChangeAtRef.current = Date.now();
+    lockedMcqStageIdRef.current = null;
+    if (autoAdvanceTimerRef.current) {
+      clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+  }, [activeStage?.id]);
   const handleSelectMcqRef = useRef<
     (optionIdx: number, opts?: { autoAdvance?: boolean }) => Promise<void>
   >(async () => {});
@@ -164,8 +177,9 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
   const handleTurnSubmit = useCallback(
     async (textOverride?: string) => {
       const cleanText = (textOverride ?? answerInput).trim();
-      if (!cleanText || !activeStage || submitting || paused) return;
+      if (!cleanText || !activeStage || submitting || submittingRef.current || paused) return;
 
+      submittingRef.current = true;
       setSubmitting(true);
       if (!textOverride) setAnswerInput('');
 
@@ -183,6 +197,7 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
         const data = await res.json();
         if (data.session) setSession(data.session);
       } finally {
+        submittingRef.current = false;
         setSubmitting(false);
       }
     },
@@ -213,15 +228,26 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
 
         agentIdRef.current = data.agent_id;
         await startAgoraVoice(data.app_id, data.channel_name, candidateUid, data.candidate_token, {
-          onRemoteAudioLevel: (lvl) => setAgentSpeaking(lvl > 15),
+          onRemoteAudioLevel: (lvl) => {
+            const speakingNow = lvl > 10;
+            if (speakingNow) lastAgentSpokeAtRef.current = Date.now();
+            agentSpeakingRef.current = speakingNow;
+            setAgentSpeaking(lvl > 15);
+          },
           onTranscript: (speaker, text, isFinal) => {
-            if (speaker === 'milo' && text.trim()) {
-              setLiveMiloCaption((prev) =>
-                isFinal ? text.trim() : prev ? `${prev} ${text.trim()}`.slice(-240) : text.trim()
-              );
-            }
             if (speaker === 'user' && isFinal && text.trim().length >= 1 && !pausedRef.current) {
               const spoken = text.trim();
+              const now = Date.now();
+
+              // Echo & stage-transition gate: ignore transcripts while Milo is speaking or just finished, or right after switching stages
+              if (
+                agentSpeakingRef.current ||
+                now - lastAgentSpokeAtRef.current < 750 ||
+                now - lastStageChangeAtRef.current < 900
+              ) {
+                return;
+              }
+
               if (screenBuddyRef.current?.isSharing()) {
                 if (/explain.*(20|twenty|last|just happened|that|this|video|screen)|what did (he|she|they) (just )?say|break (that|this) down/i.test(spoken)) {
                   screenBuddyRef.current.triggerExplain20s(spoken);
@@ -232,9 +258,14 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
                   return;
                 }
               }
+
               if (
                 stageCompletedRef.current &&
-                /\b(next|next question|move on|continue|keep going)\b/i.test(spoken)
+                !submittingRef.current &&
+                spoken.split(/\s+/).length <= 5 &&
+                /^(?:ok(?:ay)?\s+|alright\s+|let'?s\s+)?(?:next(?:\s+(?:question|stage|one))?|move\s+on|continue|keep\s+going)[.!?]*$/i.test(
+                  spoken
+                )
               ) {
                 if (autoAdvanceTimerRef.current) {
                   clearTimeout(autoAdvanceTimerRef.current);
@@ -243,6 +274,7 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
                 void handleAdvanceStageRef.current(false);
                 return;
               }
+
               if (
                 !stageCompletedRef.current &&
                 /tell me the answer|give me the answer|what'?s the answer|which (option|one) is (right|correct)|just tell me|answer to this/i.test(
@@ -262,18 +294,27 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
                 }
                 return;
               }
-              if (!stageCompletedRef.current && activeStageRef.current?.type === 'mcq') {
-                const matchedIdx = matchSpokenMcqOption(
-                  spoken,
-                  activeStageRef.current.mcqOptions
-                );
-                if (matchedIdx !== null) {
-                  void handleSelectMcqRef.current(matchedIdx, { autoAdvance: true });
-                  return;
+
+              if (activeStageRef.current?.type === 'mcq') {
+                if (
+                  !stageCompletedRef.current &&
+                  !submittingRef.current &&
+                  lockedMcqStageIdRef.current !== activeStageRef.current.id
+                ) {
+                  const matchedIdx = matchSpokenMcqOption(
+                    spoken,
+                    activeStageRef.current.mcqOptions
+                  );
+                  if (matchedIdx !== null) {
+                    void handleSelectMcqRef.current(matchedIdx, { autoAdvance: true });
+                  }
                 }
+                // Never fall through to handleTurnSubmit on an MCQ stage
+                return;
               }
-              // Feed real voice utterance directly into the Deterministic Scoring Brain!
-              if (spoken.length > 2) {
+
+              // Feed real voice utterance directly into the Deterministic Scoring Brain on non-MCQ stages
+              if (spoken.length > 2 && !submittingRef.current && !stageCompletedRef.current) {
                 void handleTurnSubmitRef.current(spoken);
               }
             }
@@ -312,7 +353,19 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
     optionIdx: number,
     opts?: { autoAdvance?: boolean }
   ) => {
-    if (!activeStage || submitting || stageResult?.completed || paused) return;
+    if (
+      !activeStage ||
+      submitting ||
+      submittingRef.current ||
+      stageResult?.completed ||
+      lockedMcqStageIdRef.current === activeStage.id ||
+      paused
+    ) {
+      return;
+    }
+    const stageIdAtSelect = activeStage.id;
+    submittingRef.current = true;
+    lockedMcqStageIdRef.current = stageIdAtSelect;
     setSubmitting(true);
     try {
       const res = await fetch('/api/study/turn', {
@@ -320,11 +373,15 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId: session.id,
-          stageId: activeStage.id,
+          stageId: stageIdAtSelect,
           action: 'answer',
           selectedOptionIndex: optionIdx,
         }),
       });
+      if (!res.ok) {
+        lockedMcqStageIdRef.current = null;
+        return;
+      }
       const data = await res.json();
       if (data.session) setSession(data.session);
 
@@ -348,10 +405,15 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
         }
         autoAdvanceTimerRef.current = setTimeout(() => {
           autoAdvanceTimerRef.current = null;
-          void handleAdvanceStageRef.current(false);
+          if (!pausedRef.current && activeStageRef.current?.id === stageIdAtSelect) {
+            void handleAdvanceStageRef.current(false);
+          }
         }, 3200);
       }
+    } catch {
+      lockedMcqStageIdRef.current = null;
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -485,11 +547,12 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
       clearTimeout(autoAdvanceTimerRef.current);
       autoAdvanceTimerRef.current = null;
     }
-    if (!activeStage || submitting) return;
+    if (!activeStage || submitting || submittingRef.current) return;
     if (isLastStage) {
       await handleEndSession();
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await fetch('/api/study/turn', {
@@ -505,7 +568,6 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
       if (data.session) {
         setSession(data.session);
         setPendingRepair(null);
-        setLiveMiloCaption(null);
         const nextSt = data.session.stages[data.session.currentStageIndex];
         if (agentIdRef.current && nextSt) {
           const optsText =
@@ -525,6 +587,7 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
         }
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1079,7 +1142,6 @@ export default function StudyRoomClient({ initialSession }: StudyRoomClientProps
           {/* 1. Top Card: Piixpal Milo Companion */}
           <MiloCompanionCard
             mood={session.miloMood}
-            caption={liveMiloCaption || latestMiloTurn?.text || activeStage?.prompt || 'Ready to study!'}
             isSpeaking={agentSpeaking}
             isListening={voiceStatus === 'live' || dictating}
             voiceActive={voiceStatus === 'live'}
